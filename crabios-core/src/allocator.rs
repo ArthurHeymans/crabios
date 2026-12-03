@@ -2,9 +2,10 @@
 //! [`crabefi_drivers::dma::PageAllocator`] plus optional `#[global_allocator]`.
 //!
 //! Unlike UEFI (where drivers are quiesced at `ExitBootServices`), legacy BIOS
-//! drivers remain active after `INT 19h`. All DMA buffers, controller structs,
-//! and heap allocations live inside a contiguous E820-reserved RAM region
-//! carved out below 4 GiB.
+//! drivers remain active after `INT 19h`, and some allocate DMA buffers per
+//! transfer (e.g. xHCI bulk transfers). All DMA buffers, controller structs
+//! and heap allocations live in a contiguous E820-reserved RAM region below
+//! 4 GiB; DMA pages are tracked in a bitmap so freed buffers are reused.
 
 use core::ops::RangeInclusive;
 
@@ -22,43 +23,117 @@ pub const PAGE_POOL_SIZE: u64 = 14 * 1024 * 1024;
 /// Total reserved pool size (16 MiB).
 pub const TOTAL_POOL_SIZE: u64 = HEAP_SIZE as u64 + PAGE_POOL_SIZE;
 
-struct PoolState {
+const POOL_PAGES: usize = (PAGE_POOL_SIZE / PAGE_SIZE) as usize;
+const BITMAP_WORDS: usize = POOL_PAGES.div_ceil(64);
+
+/// First-fit page allocator over a fixed pool, one bit per page.
+pub struct PagePool {
     base: u64,
-    end: u64,
-    next: u64,
+    /// Bit set = page allocated.
+    used: [u64; BITMAP_WORDS],
 }
 
-impl PoolState {
-    const fn empty() -> Self {
+impl PagePool {
+    pub const fn empty() -> Self {
         Self {
             base: 0,
-            end: 0,
-            next: 0,
+            used: [0; BITMAP_WORDS],
         }
     }
 
-    fn alloc(&mut self, pages: u64, range: RangeInclusive<u64>, align: u64) -> Option<u64> {
-        if pages == 0 || self.base == 0 {
+    pub fn init(&mut self, base: u64) {
+        self.base = base;
+        self.used = [0; BITMAP_WORDS];
+    }
+
+    fn is_used(&self, page: usize) -> bool {
+        self.used
+            .get(page / 64)
+            .is_some_and(|w| w & (1 << (page % 64)) != 0)
+    }
+
+    fn set_range(&mut self, first: usize, count: usize, used: bool) {
+        for page in first..first + count {
+            if let Some(w) = self.used.get_mut(page / 64) {
+                if used {
+                    *w |= 1 << (page % 64);
+                } else {
+                    *w &= !(1 << (page % 64));
+                }
+            }
+        }
+    }
+
+    pub fn free_pages(&self) -> usize {
+        (0..POOL_PAGES).filter(|&p| !self.is_used(p)).count()
+    }
+
+    /// Allocate `pages` contiguous pages whose physical range lies within
+    /// `range` and starts on an `align` boundary.
+    pub fn alloc(&mut self, pages: u64, range: RangeInclusive<u64>, align: u64) -> Option<u64> {
+        if pages == 0 || self.base == 0 || pages > POOL_PAGES as u64 {
             return None;
         }
-        let bytes = pages.checked_mul(PAGE_SIZE)?;
+        let count = pages as usize;
         let align = align.max(PAGE_SIZE);
-        let start = self.next.max(*range.start());
-        let aligned = (start.checked_add(align - 1)?) & !(align - 1);
-        let last = aligned.checked_add(bytes)?.checked_sub(1)?;
-        if last > *range.end() || aligned + bytes > self.end {
+        if !align.is_power_of_two() {
             return None;
         }
-        self.next = aligned + bytes;
-        Some(aligned)
+        let bytes = pages * PAGE_SIZE;
+
+        let mut page = 0usize;
+        while page + count <= POOL_PAGES {
+            let addr = self.base + page as u64 * PAGE_SIZE;
+            let aligned = addr.checked_next_multiple_of(align)?;
+            if aligned != addr {
+                page += ((aligned - addr) / PAGE_SIZE) as usize;
+                continue;
+            }
+            if addr < *range.start() {
+                page += (range.start() - addr).div_ceil(PAGE_SIZE) as usize;
+                continue;
+            }
+            if addr + bytes - 1 > *range.end() {
+                return None;
+            }
+            match (page..page + count).find(|&p| self.is_used(p)) {
+                Some(busy) => page = busy + 1,
+                None => {
+                    self.set_range(page, count, true);
+                    return Some(addr);
+                }
+            }
+        }
+        None
+    }
+
+    /// Free `pages` pages at `address`. Returns `false` (and changes nothing)
+    /// unless the whole range is currently allocated from this pool.
+    pub fn free(&mut self, address: u64, pages: u64) -> bool {
+        if pages == 0 || address < self.base || !(address - self.base).is_multiple_of(PAGE_SIZE) {
+            return false;
+        }
+        let first = ((address - self.base) / PAGE_SIZE) as usize;
+        let count = pages as usize;
+        if first.checked_add(count).is_none_or(|end| end > POOL_PAGES)
+            || (first..first + count).any(|p| !self.is_used(p))
+        {
+            return false;
+        }
+        self.set_range(first, count, false);
+        true
     }
 }
 
 struct BiosPageAllocator {
-    pool: Mutex<PoolState>,
+    pool: Mutex<PagePool>,
 }
 
-impl PageAllocator for BiosPageAllocator {
+// SAFETY: allocations come from a nonzero, identity-mapped pool of RAM that
+// is E820-reserved for crabios and never handed to anyone else; the bitmap
+// makes every allocation exclusive until it is freed, and `PagePool::alloc`
+// honours the requested size, alignment and range.
+unsafe impl PageAllocator for BiosPageAllocator {
     fn allocate_pages(&self, pages: u64, max_address: u64) -> Option<u64> {
         self.pool.lock().alloc(pages, 0..=max_address, PAGE_SIZE)
     }
@@ -72,36 +147,91 @@ impl PageAllocator for BiosPageAllocator {
         self.pool.lock().alloc(pages, range, align)
     }
 
-    fn free_pages(&self, _address: u64, _pages: u64) -> bool {
-        // Bump allocator inside the reserved BIOS pool; short-lived DMA
-        // buffers are tiny compared to the 14 MiB pool.
-        true
+    unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
+        self.pool.lock().free(address, pages)
     }
 }
 
 static BIOS_PAGE_ALLOCATOR: BiosPageAllocator = BiosPageAllocator {
-    pool: Mutex::new(PoolState::empty()),
+    pool: Mutex::new(PagePool::empty()),
 };
 
 /// Initialize the reserved BIOS heap and DMA page pool at `pool_base`
 /// (must be 4 KiB-aligned, below 4 GiB, and marked reserved in E820).
 pub fn init(pool_base: u64) {
-    assert!(
-        pool_base.is_multiple_of(PAGE_SIZE),
-        "BIOS pool must be page-aligned"
-    );
+    debug_assert!(pool_base.is_multiple_of(PAGE_SIZE));
 
     #[cfg(feature = "global-allocator")]
+    // SAFETY: `pool_base..pool_base + HEAP_SIZE` is reserved RAM owned by
+    // crabios for the rest of the firmware lifetime and used by nothing else.
     unsafe {
         GLOBAL_HEAP.lock().init(pool_base as *mut u8, HEAP_SIZE);
     }
 
-    let page_pool_base = pool_base + HEAP_SIZE as u64;
-    let mut state = BIOS_PAGE_ALLOCATOR.pool.lock();
-    state.base = page_pool_base;
-    state.next = page_pool_base;
-    state.end = page_pool_base + PAGE_POOL_SIZE;
-    drop(state);
+    BIOS_PAGE_ALLOCATOR
+        .pool
+        .lock()
+        .init(pool_base + HEAP_SIZE as u64);
 
-    crabefi_drivers::dma::set_page_allocator(&BIOS_PAGE_ALLOCATOR);
+    if !crabefi_drivers::dma::set_page_allocator(&BIOS_PAGE_ALLOCATOR) {
+        log::warn!("A DMA page allocator was already registered; keeping it");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x1000_0000;
+
+    fn pool() -> PagePool {
+        let mut p = PagePool::empty();
+        p.init(BASE);
+        p
+    }
+
+    #[test]
+    fn freed_pages_are_reused() {
+        let mut p = pool();
+        let total = p.free_pages();
+        // Far more transfers than the pool could hold without freeing.
+        for _ in 0..10 * POOL_PAGES {
+            let a = p.alloc(17, 0..=u64::MAX, PAGE_SIZE).unwrap();
+            assert!(p.free(a, 17));
+        }
+        assert_eq!(p.free_pages(), total);
+    }
+
+    #[test]
+    fn respects_alignment_and_range() {
+        let mut p = pool();
+        let _ = p.alloc(1, 0..=u64::MAX, PAGE_SIZE).unwrap();
+        let a = p.alloc(2, 0..=u64::MAX, 0x10000).unwrap();
+        assert_eq!(a % 0x10000, 0);
+        let lo = BASE + 0x40_0000;
+        let b = p.alloc(1, lo..=lo + 0xFFFF, PAGE_SIZE).unwrap();
+        assert!(b >= lo && b + PAGE_SIZE - 1 <= lo + 0xFFFF);
+        assert_eq!(p.alloc(1, 0..=BASE - 1, PAGE_SIZE), None);
+    }
+
+    #[test]
+    fn rejects_bogus_frees() {
+        let mut p = pool();
+        let a = p.alloc(4, 0..=u64::MAX, PAGE_SIZE).unwrap();
+        assert!(!p.free(a + 1, 1));
+        assert!(!p.free(a, 5));
+        assert!(!p.free(BASE - PAGE_SIZE, 1));
+        assert!(p.free(a, 4));
+        assert!(!p.free(a, 4));
+    }
+
+    #[test]
+    fn exhaustion_returns_none() {
+        let mut p = pool();
+        assert!(
+            p.alloc(POOL_PAGES as u64, 0..=u64::MAX, PAGE_SIZE)
+                .is_some()
+        );
+        assert_eq!(p.alloc(1, 0..=u64::MAX, PAGE_SIZE), None);
+    }
 }

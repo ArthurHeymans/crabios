@@ -4,7 +4,8 @@
 //! or wrapped in a standalone coreboot payload (`crabios-coreboot`), sharing
 //! `crabefi-drivers` via its pluggable [`crabefi_drivers::dma::PageAllocator`].
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+#![feature(abi_x86_interrupt)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
@@ -12,6 +13,7 @@ extern crate alloc;
 pub mod allocator;
 pub mod bios;
 pub mod bregs;
+pub mod cpu;
 pub mod dispatch;
 #[cfg(feature = "native-boot")]
 pub mod linux_boot;
@@ -26,32 +28,33 @@ use crabefi_memmap::{MemoryRegion, RegionType};
 #[cfg(feature = "native-boot")]
 pub use platform::NativeBootConfig;
 pub use platform::{
-    BlockDevice, BlockDeviceInfo, BlockError, ConsoleInput, DebugOutput, FramebufferConfig, Key,
-    KeyState, MemoryRegion as BiosMemoryRegion, MemoryType, PciEcamRegion, PlatformConfig,
-    ResetHandler, Timer,
+    BlockDevice, BlockDeviceInfo, BlockError, Console, ConsoleInput, DebugOutput,
+    FramebufferConfig, Key, KeyState, LegacyRegion, MemoryRegion as BiosMemoryRegion, MemoryType,
+    PciEcamRegion, PlatformConfig, ResetHandler, SerialConfig, Timer,
 };
 
-/// Select a 4 KiB-aligned `size`-byte reserved pool below 4 GiB that avoids
-/// low memory (< 16 MiB) and `firmware_region`.
-fn find_reserved_pool(memory_map: &[MemoryRegion], firmware_region: (u64, u64), size: u64) -> u64 {
+/// Legacy BIOS area reserved in E820: EBDA through the end of the F-segment.
+const LOW_RESERVED: (u64, u64) = (bios::EBDA_PHYS, 0x10_0000);
+
+/// Select a 4 KiB-aligned `size`-byte RAM range below 4 GiB that avoids
+/// low memory (< 16 MiB) and `firmware_region`, preferring the highest.
+fn find_reserved_pool(
+    memory_map: &[MemoryRegion],
+    firmware_region: (u64, u64),
+    size: u64,
+) -> Option<u64> {
     const MIN_BASE: u64 = 0x0100_0000; // Keep first 16 MiB free for bootloaders/kernels.
     const MAX_END: u64 = 0x1_0000_0000; // Stay below 4 GiB for 32-bit DMA & trampoline.
 
-    let fw_start = firmware_region.0;
-    let fw_end = firmware_region.1;
-
-    // Prefer the highest fitting slice below 4 GiB.
+    let (fw_start, fw_end) = firmware_region;
     let mut best: Option<u64> = None;
-    for r in memory_map {
-        if r.region_type != RegionType::Ram {
-            continue;
-        }
+    for r in memory_map
+        .iter()
+        .filter(|r| r.region_type == RegionType::Ram)
+    {
         let r_start = r.base.max(MIN_BASE);
         let r_end = r.base.saturating_add(r.size).min(MAX_END);
-        if r_end <= r_start {
-            continue;
-        }
-        // Check sub-ranges outside `firmware_region`.
+        // Sub-ranges of this region outside `firmware_region`.
         let candidates = [(r_start, r_end.min(fw_start)), (r_start.max(fw_end), r_end)];
         for (c_start, c_end) in candidates {
             if c_end <= c_start || c_end - c_start < size {
@@ -63,60 +66,97 @@ fn find_reserved_pool(memory_map: &[MemoryRegion], firmware_region: (u64, u64), 
             }
         }
     }
+    best
+}
 
-    best.expect("no suitable <4 GiB RAM region for crabios reserved pool")
+/// Report an initialization failure and stop.
+fn fatal(what: core::fmt::Arguments<'_>) -> ! {
+    log::error!("crabios: {}", what);
+    cpu::halt_forever()
+}
+
+fn init_console(console: Console) -> Option<u16> {
+    match console {
+        Console::None => None,
+        Console::Uart(cfg) => {
+            serial::init_from_config(&cfg);
+            (!cfg.mmio).then_some(cfg.baseaddr as u16)
+        }
+        Console::Platform(out) => {
+            // SAFETY: `out` is `'static` and lives for the firmware lifetime.
+            unsafe { serial::init_from_platform_raw(out) };
+            None
+        }
+    }
 }
 
 /// Initialize `crabios` from the platform configuration, enumerate hardware
 /// using `crabefi-drivers`, install the 16-bit BIOS shim in `0xF0000`, and
 /// boot the first bootable MBR disk via `INT 19h`.
+///
+/// Replaces the CPU's GDT and IDT with `crabios`'s own (see [`cpu`]).
 pub fn init_platform(config: PlatformConfig<'_>) -> ! {
-    // 1. Initialize COM1 serial console & timing first so logging works immediately.
-    serial::init_from_config(&serial::SerialConfig {
-        mmio: false,
-        baseaddr: serial::COM1 as u64,
-        baud: 115_200,
-        regwidth: 1,
-        input_hertz: 0,
-    });
-    time::init_from_platform(config.timer);
-
+    // 1. Console first so everything below can log; then descriptor tables
+    //    so CPU exceptions are reported rather than triple-faulting.
+    let com_port = init_console(config.console);
+    cpu::init();
+    match config.timer {
+        Some(timer) => time::init_from_platform(timer),
+        None => time::init(config.acpi_rsdp),
+    }
     log::info!("=== crabios starting (64-bit Rust BIOS + 16-bit real-mode shim) ===");
 
-    // 2. Carve out an E820-reserved pool for heap + DMA pages and register
-    //    `BiosPageAllocator` with `crabefi-drivers`.
-    let pool_base = find_reserved_pool(
+    // 2. BIOS Data Area before anything stores state in it.
+    bios::init_bda(com_port);
+
+    // 3. Reserved pool for heap + DMA pages, registered with `crabefi-drivers`.
+    let Some(pool_base) = find_reserved_pool(
         config.memory_map,
         config.firmware_region,
         allocator::TOTAL_POOL_SIZE,
-    );
+    ) else {
+        fatal(format_args!(
+            "no {} MiB RAM region below 4 GiB for the BIOS pool (memory map has {} entries)",
+            allocator::TOTAL_POOL_SIZE >> 20,
+            config.memory_map.len()
+        ));
+    };
     let pool_end = pool_base + allocator::TOTAL_POOL_SIZE;
     log::info!(
         "Reserved BIOS pool: {:#010x}..{:#010x} ({} MiB)",
         pool_base,
         pool_end,
-        allocator::TOTAL_POOL_SIZE / (1024 * 1024)
+        allocator::TOTAL_POOL_SIZE >> 20
     );
     allocator::init(pool_base);
 
-    // 3. Initialize display (linear framebuffer + legacy VGA text 0xB8000) and E820 map.
-    bios::display::init(config.framebuffer);
-    bios::e820::init(
+    // 4. E820 map and display.
+    if let Err(e) = bios::e820::init(
         config.memory_map,
+        LOW_RESERVED,
         config.firmware_region,
         (pool_base, pool_end),
-    );
+    ) {
+        fatal(format_args!("cannot build the E820 map: {:?}", e));
+    }
+    bios::display::init(config.framebuffer);
     #[cfg(feature = "native-boot")]
     linux_boot::init();
+    if let Some(reset) = config.reset {
+        bios::int19::set_reset_handler(reset);
+    }
 
-    // 4. Initialize PCI & bind shared `crabefi-drivers` (NVMe, AHCI, SDHCI, USB).
-    if !config.pci_ecam_regions.is_empty() {
-        let _ = pci::set_ecam_regions(config.pci_ecam_regions);
+    // 5. PCI and the shared `crabefi-drivers` (NVMe, AHCI, SDHCI, USB).
+    if !config.pci_ecam_regions.is_empty()
+        && pci::set_ecam_regions(config.pci_ecam_regions).is_err()
+    {
+        log::warn!("Invalid PCIe ECAM regions; using legacy configuration access");
     }
     pci::init();
     pci::bind_drivers(|_| true);
-
-    // Register any platform-provided block devices.
+    // Let USB enumeration finish so USB disks exist before INT 13h drives
+    // are snapshotted below.
+    crabefi_drivers::drivers::usb::settle_buses();
     if !config.block_devices.is_empty() {
         // SAFETY: `init_platform` never returns (`-> !`), so the devices live
         // for the remaining firmware lifetime.
@@ -124,26 +164,67 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
             storage::register_platform_block_devices(config.block_devices);
         }
     }
-
-    // Initialize PS/2 keyboard if present.
     keyboard::init();
 
-    // 5. Optional direct Linux boot via shared `crabefi-boot` (GPT/FAT/ext4 + BLS/GRUB).
+    // 6. Optional direct Linux boot via `crabefi-boot` (GPT/FAT/ext4 + BLS/GRUB).
     #[cfg(feature = "native-boot")]
-    if let Some(nb) = config.native_boot
-        && nb.try_before_mbr
-    {
-        linux_boot::try_discover_and_boot(nb.acpi_rsdp, config.framebuffer.as_ref());
+    if config.native_boot.is_some_and(|nb| nb.try_before_mbr) {
+        linux_boot::try_discover_and_boot(config.acpi_rsdp, config.framebuffer.as_ref());
     }
 
-    // 6. Snapshot discovered storage devices as BIOS INT 13h drives (0x80..).
-    let num_drives = bios::int13::init_drives();
+    // 7. Storage devices become INT 13h drives 0x80..
+    bios::set_hard_disk_count(bios::int13::init_drives());
 
-    // 6. Install 16-bit real-mode shim in 0xF0000 and populate IVT + BDA.
-    let hdr = shim16::install(config.pml4_phys, dispatch::crabios_dispatch);
-    bios::init_ivt_and_bda(&hdr, num_drives);
-    log::info!("Installed 16-bit BIOS shim at 0xF0000 and initialized IVT/BDA");
+    // 8. Install the 16-bit shim and ACPI/SMBIOS entry points in the
+    //    F-segment, point the IVT at it and set up the PIC/PIT for real mode.
+    let tables = shim16::LegacyTables {
+        acpi_rsdp: config.acpi_rsdp,
+        smbios_entry: config.smbios_entry,
+    };
+    let (hdr, fseg_data) = match shim16::install(
+        config.pml4_phys,
+        dispatch::crabios_dispatch,
+        config.legacy_region,
+        &tables,
+    ) {
+        Ok(v) => v,
+        Err(e) => fatal(format_args!("cannot install the 16-bit shim: {:?}", e)),
+    };
+    bios::int10::set_fseg_data(fseg_data);
+    bios::install_ivt(&hdr);
+    bios::pic::init();
+    log::info!("Installed 16-bit BIOS shim at 0xF0000 and initialized IVT/BDA/PIC");
 
-    // 7. Boot first bootable MBR disk!
+    // 9. Boot the first bootable MBR disk.
     bios::int19::boot_first_disk()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ram(base: u64, size: u64) -> MemoryRegion {
+        MemoryRegion {
+            base,
+            size,
+            region_type: RegionType::Ram,
+        }
+    }
+
+    #[test]
+    fn pool_avoids_firmware_and_low_memory() {
+        let map = [ram(0x10_0000, 0x7FF0_0000)];
+        let fw = (0x7000_0000, 0x7100_0000);
+        let base = find_reserved_pool(&map, fw, 16 << 20).unwrap();
+        assert_eq!(base, 0x8000_0000 - (16 << 20));
+
+        let fw_top = (0x7F00_0000, 0x8000_0000);
+        let base = find_reserved_pool(&map, fw_top, 16 << 20).unwrap();
+        assert_eq!(base + (16 << 20), 0x7F00_0000);
+
+        assert_eq!(
+            find_reserved_pool(&[ram(0, 0x100_0000)], fw, 16 << 20),
+            None
+        );
+    }
 }

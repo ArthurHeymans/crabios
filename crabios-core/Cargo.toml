@@ -10,7 +10,7 @@ default = ["xhci", "native-boot"]
 xhci = ["crabefi-drivers/xhci"]
 native-boot = ["dep:crabefi-boot"]
 ext4 = ["crabefi-boot?/ext4"]
-global-allocator = []
+global-allocator = ["dep:linked_list_allocator"]
 
 [dependencies]
 crabefi-boot = { workspace = true, optional = true }
@@ -18,7 +18,7 @@ crabefi-drivers = { workspace = true }
 crabefi-memmap = { workspace = true }
 crabefi-ui = { workspace = true }
 heapless = { workspace = true }
-linked_list_allocator = { workspace = true }
+linked_list_allocator = { workspace = true, optional = true }
 log = { workspace = true }
 spin = { workspace = true }
 x86_64 = { workspace = true }
