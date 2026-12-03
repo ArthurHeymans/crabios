@@ -6,7 +6,7 @@
 //!   8x16 font.
 //! - VESA VBE 2.0 mode `0x118` exposing the platform linear framebuffer.
 
-use crabefi_drivers::arch::x86_64::io;
+use crabefi_drivers::arch::x86::io;
 use crabefi_ui::FramebufferConfig;
 use spin::Mutex;
 use zerocopy::little_endian::{U16, U32};
@@ -334,10 +334,22 @@ impl DisplayState {
     }
 }
 
+fn framebuffer_fits_in(f: &FramebufferConfig, max_addr: u64) -> bool {
+    let line = u64::from(f.stride) * u64::from(f.bits_per_pixel / 8);
+    f.width != 0
+        && f.width <= f.stride
+        && line.checked_mul(u64::from(f.height)).is_some_and(|size| {
+            size <= isize::MAX as u64
+                && crate::phys_range_fits_within(f.physical_address, size, max_addr)
+        })
+}
+
 /// Initialize the display (blank 80x25 text screen) and BDA video fields.
 pub fn init(fb: Option<FramebufferConfig>) {
     let mut st = DISPLAY.lock();
-    st.fb = fb.filter(|f| f.physical_address != 0 && matches!(f.bits_per_pixel, 16 | 24 | 32));
+    st.fb = fb.filter(|f| {
+        matches!(f.bits_per_pixel, 16 | 24 | 32) && framebuffer_fits_in(f, usize::MAX as u64)
+    });
     st.screen = TextScreen::new();
     st.col = 0;
     st.row = 0;
@@ -646,6 +658,30 @@ fn draw_fb_cell(fb: &FramebufferConfig, row: usize, col: usize, cell: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_empty_or_unaddressable_32bit_framebuffers() {
+        let mut f = FramebufferConfig {
+            physical_address: (1u64 << 32) - 8,
+            width: 2,
+            height: 1,
+            stride: 2,
+            bits_per_pixel: 32,
+            red_mask_pos: 16,
+            red_mask_size: 8,
+            green_mask_pos: 8,
+            green_mask_size: 8,
+            blue_mask_pos: 0,
+            blue_mask_size: 8,
+        };
+        let max32 = u64::from(u32::MAX);
+        assert!(framebuffer_fits_in(&f, max32));
+        f.physical_address += 4;
+        assert!(!framebuffer_fits_in(&f, max32));
+        f.physical_address = 1u64 << 32;
+        f.height = 0;
+        assert!(!framebuffer_fits_in(&f, max32));
+    }
 
     fn screen_with_rows() -> TextScreen {
         let mut s = TextScreen::new();

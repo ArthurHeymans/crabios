@@ -7,7 +7,8 @@
 //! - direct calls and jumps;
 //! - functions whose address reachable code materializes (`lea`/`mov $imm`);
 //! - function pointers inside data objects (vtables, closure shims) that
-//!   reachable code references;
+//!   reachable code references, using actual linker relocations rather than
+//!   interpreting arbitrary data words as pointers;
 //! - for indirect calls through trait objects created during initialization
 //!   (and so never referenced by reachable code), every implementation of the
 //!   traits listed in [`RUNTIME_TRAITS`].
@@ -39,12 +40,23 @@ const RUNTIME_TRAITS: &[&str] = &[
     " as crabefi_drivers::platform::DebugOutput>::",
     " as crabefi_drivers::drivers::keyboard_common::KeyboardDevice>::",
     " as crabefi_drivers::drivers::storage::Driver>::",
+    " as crabefi_drivers::drivers::usb::controller::UsbController>::",
+    " as crabefi_drivers::drivers::usb::port::PortController>::",
+    " as crabios_core::platform::ResetHandler>::",
     " as core::future::future::Future>::poll",
     " as log::Log>::",
     " as core::fmt::Write>::",
     " as core::fmt::Display>::fmt",
     " as core::fmt::Debug>::fmt",
     " as core::fmt::LowerHex>::fmt",
+];
+
+// Rust emits the dynamic poll entries for these boxed async functions as
+// closures, not as `<... as Future>::poll` symbols. Both can run when a BIOS
+// call polls USB background work, even though the executor is set up at boot.
+const RUNTIME_ASYNC: &[&str] = &[
+    "crabefi_drivers::drivers::usb::port::buses::{closure#0}",
+    "crabefi_drivers::drivers::usb::port::port_task::<crabefi_drivers::drivers::usb::port::Port>::{closure#0}",
 ];
 
 const PANIC_TARGETS: &[&str] = &[
@@ -79,7 +91,7 @@ fn clean_name(name: &str) -> String {
     }
 }
 
-fn disassemble(elf_path: &Path) -> BTreeMap<u64, Function> {
+fn disassemble(elf_path: &Path, word_size: usize) -> BTreeMap<u64, Function> {
     let out = Command::new("objdump")
         .args(["-d", "--demangle", "--no-show-raw-insn", "-M", "att"])
         .arg(elf_path)
@@ -147,6 +159,17 @@ fn disassemble(elf_path: &Path) -> BTreeMap<u64, Function> {
             {
                 f.refs.insert(imm);
             }
+            // ELF32 static code uses absolute memory operands rather than
+            // RIP-relative references, e.g. mov 0x2041000(%eax),%ecx.
+            if word_size == 4
+                && let Some(addr) = tok
+                    .trim_start_matches('*')
+                    .strip_prefix("0x")
+                    .and_then(parse_hex)
+                && addr >= 0x10_0000
+            {
+                f.refs.insert(addr);
+            }
         }
     }
     funcs
@@ -154,8 +177,8 @@ fn disassemble(elf_path: &Path) -> BTreeMap<u64, Function> {
 
 /// Reachable functions with abort sites: name -> count.
 fn reachable_aborts(elf_path: &Path) -> (usize, BTreeMap<String, usize>) {
-    let funcs = disassemble(elf_path);
     let elf = Elf::parse(&fs::read(elf_path).expect("read ELF"));
+    let funcs = disassemble(elf_path, elf.word_size);
     let starts: Vec<u64> = funcs.keys().copied().collect();
     let containing = |addr: u64| -> Option<u64> {
         let i = starts.partition_point(|&s| s <= addr);
@@ -163,7 +186,10 @@ fn reachable_aborts(elf_path: &Path) -> (usize, BTreeMap<String, usize>) {
     };
     let trait_impls: Vec<u64> = funcs
         .iter()
-        .filter(|(_, f)| RUNTIME_TRAITS.iter().any(|t| f.name.contains(t)))
+        .filter(|(_, f)| {
+            RUNTIME_TRAITS.iter().any(|t| f.name.contains(t))
+                || RUNTIME_ASYNC.contains(&f.name.as_str())
+        })
         .map(|(&a, _)| a)
         .collect();
 
@@ -184,17 +210,15 @@ fn reachable_aborts(elf_path: &Path) -> (usize, BTreeMap<String, usize>) {
         let f = &funcs[&addr];
         stack.extend(f.direct.iter().filter_map(|&t| containing(t)));
         for &r in &f.refs {
-            if funcs.contains_key(&r) {
+            if funcs.contains_key(&r) && r != elf.entry {
                 stack.push(r);
-            } else if let Some((start, data)) = elf.object_at(r)
-                && seen_data.insert(start)
+            } else if let Some(range) = elf.object_at(r)
+                && seen_data.insert(range.start)
             {
-                for word in data.as_chunks::<8>().0 {
-                    let p = u64::from_le_bytes(*word);
-                    if funcs.contains_key(&p) {
-                        stack.push(p);
-                    }
-                }
+                stack.extend(
+                    elf.pointers_in(range)
+                        .filter(|p| *p != elf.entry && funcs.contains_key(p)),
+                );
             }
         }
         if f.indirect && !traits_added {
@@ -213,16 +237,37 @@ fn reachable_aborts(elf_path: &Path) -> (usize, BTreeMap<String, usize>) {
     (seen.len(), aborts)
 }
 
-/// Parse `<count> <function>  # reason` lines.
-fn read_allowlist(path: &Path) -> HashMap<String, usize> {
+/// Parse `[arch] <count> <function>  # reason` lines.
+///
+/// Unprefixed lines apply to all architectures; lines prefixed with `[x86_64]`
+/// or `[i686]` apply only to that architecture and always override shared lines.
+fn read_allowlist(path: &Path, arch: &str) -> HashMap<String, usize> {
     let text =
         fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-    let mut map = HashMap::new();
+    let mut shared = HashMap::new();
+    let mut arch_only = HashMap::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let (tagged, line) = if let Some(rest) = line.strip_prefix('[') {
+            let (tag, rest) = rest
+                .split_once(']')
+                .unwrap_or_else(|| panic!("{}:{}: unclosed `[arch]` tag", path.display(), n + 1));
+            assert!(
+                matches!(tag, "x86_64" | "i686"),
+                "{}:{}: unknown arch tag [{tag}]",
+                path.display(),
+                n + 1
+            );
+            if tag != arch {
+                continue;
+            }
+            (true, rest.trim())
+        } else {
+            (false, line)
+        };
         let (entry, reason) = line
             .split_once("  # ")
             .unwrap_or_else(|| panic!("{}:{}: missing `  # reason`", path.display(), n + 1));
@@ -242,14 +287,16 @@ fn read_allowlist(path: &Path) -> HashMap<String, usize> {
         let count = count
             .parse()
             .unwrap_or_else(|_| panic!("{}:{}: bad count", path.display(), n + 1));
-        map.insert(name.trim().to_string(), count);
+        let target = if tagged { &mut arch_only } else { &mut shared };
+        target.insert(name.trim().to_string(), count);
     }
-    map
+    shared.extend(arch_only);
+    shared
 }
 
-pub fn run(elf_path: &Path, allowlist_path: &Path) {
+pub fn run(elf_path: &Path, allowlist_path: &Path, arch: &str) {
     let (reachable, aborts) = reachable_aborts(elf_path);
-    let allowed = read_allowlist(allowlist_path);
+    let allowed = read_allowlist(allowlist_path, arch);
 
     let mut problems = Vec::new();
     for (name, &count) in &aborts {

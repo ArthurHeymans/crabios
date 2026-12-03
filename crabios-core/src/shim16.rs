@@ -13,7 +13,7 @@ pub const FSEG_BASE: u64 = 0x000F_0000;
 pub const FSEG_SEG: u16 = 0xF000;
 const FSEG_SIZE: usize = 0x1_0000;
 
-/// Dedicated 64 KiB 64-bit stack used during BIOS interrupt dispatch.
+/// Dedicated 64 KiB stack used during BIOS interrupt dispatch.
 #[repr(C, align(16))]
 struct DispatchStack([u8; 64 * 1024]);
 
@@ -68,6 +68,7 @@ pub enum InstallError {
     /// The shim does not fit into the F-segment.
     TooLarge,
     /// The PML4 is above 4 GiB and unreachable from the 32-bit trampoline.
+    #[cfg(target_arch = "x86_64")]
     Pml4Above4G,
     /// Data written to `0xF0000` did not read back: the F-segment is not
     /// writable RAM on this platform (provide a [`LegacyRegion`]).
@@ -126,19 +127,21 @@ fn checksum_ok(bytes: &[u8]) -> bool {
 
 /// Read and validate an ACPI RSDP at `addr`; returns its bytes.
 fn read_rsdp(addr: u64) -> Option<&'static [u8]> {
+    let ptr = crate::phys_range_to_ptr(addr, 36)?;
     // SAFETY: the platform passed an RSDP address in identity-mapped memory.
-    let head = unsafe { core::slice::from_raw_parts(addr as *const u8, 20) };
+    let head = unsafe { core::slice::from_raw_parts(ptr, 20) };
     if &head[..8] != b"RSD PTR " || !checksum_ok(head) {
         return None;
     }
     if head[15] >= 2 {
-        // SAFETY: ACPI 2.0+ RSDPs are 36 bytes; length is at offset 20.
+        // SAFETY: ACPI 2.0+ RSDPs are at least 36 bytes; length is at offset 20.
         let len = unsafe { core::ptr::read_unaligned((addr + 20) as *const u32) } as usize;
         if !(36..=64).contains(&len) {
             return None;
         }
-        // SAFETY: `len` bytes were validated above.
-        let full = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+        let full_ptr = crate::phys_range_to_ptr(addr, len)?;
+        // SAFETY: `len` bytes were validated above to fit in addressable memory.
+        let full = unsafe { core::slice::from_raw_parts(full_ptr, len) };
         checksum_ok(full).then_some(full)
     } else {
         Some(head)
@@ -147,8 +150,9 @@ fn read_rsdp(addr: u64) -> Option<&'static [u8]> {
 
 /// Read and validate an SMBIOS 2.x (`_SM_`) or 3.x (`_SM3_`) entry point.
 fn read_smbios_entry(addr: u64) -> Option<&'static [u8]> {
+    let ptr = crate::phys_range_to_ptr(addr, 32)?;
     // SAFETY: the platform passed an SMBIOS entry point in identity-mapped memory.
-    let head = unsafe { core::slice::from_raw_parts(addr as *const u8, 8) };
+    let head = unsafe { core::slice::from_raw_parts(ptr, 8) };
     let len = if &head[..5] == b"_SM3_" {
         head[6] as usize
     } else if &head[..4] == b"_SM_" {
@@ -159,8 +163,9 @@ fn read_smbios_entry(addr: u64) -> Option<&'static [u8]> {
     if !(0x18..=0x40).contains(&len) {
         return None;
     }
-    // SAFETY: `len` bytes of entry point as declared by its header.
-    let ep = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    let ep_ptr = crate::phys_range_to_ptr(addr, len)?;
+    // SAFETY: `len` bytes of entry point as declared by its header and range-checked.
+    let ep = unsafe { core::slice::from_raw_parts(ep_ptr, len) };
     checksum_ok(ep).then_some(ep)
 }
 
@@ -174,7 +179,7 @@ pub struct LegacyTables {
 /// copy the legacy table entry points after it, write-protect the segment
 /// and return the shim header and data offsets.
 pub fn install(
-    pml4_phys: u64,
+    #[cfg(target_arch = "x86_64")] pml4_phys: u64,
     dispatch_fn: extern "C" fn(&mut Bregs),
     legacy_region: Option<&dyn LegacyRegion>,
     tables: &LegacyTables,
@@ -182,7 +187,8 @@ pub fn install(
     if SHIM16_BIN.len() > FSEG_SIZE / 2 {
         return Err(InstallError::TooLarge);
     }
-    if pml4_phys >= u32::MAX as u64 {
+    #[cfg(target_arch = "x86_64")]
+    if pml4_phys > u32::MAX as u64 {
         return Err(InstallError::Pml4Above4G);
     }
 
@@ -205,7 +211,10 @@ pub fn install(
         }
 
         let hdr = FSEG_BASE as *mut ShimHeader;
-        (*hdr).cr3 = pml4_phys;
+        #[cfg(target_arch = "x86_64")]
+        {
+            (*hdr).cr3 = pml4_phys;
+        }
         (*hdr).dispatch_fn = dispatch_fn as *const () as u64;
         (*hdr).stack_top = stack_top as u64;
         (*hdr).idt_limit = idt_limit;
@@ -245,13 +254,13 @@ pub fn install(
     Ok((hdr, data))
 }
 
-/// Transition from 64-bit long mode to 16-bit real mode and jump to
+/// Transition from protected or long mode to 16-bit real mode and jump to
 /// `0x0000:0x7C00` with `DL = boot_drive`.
 pub fn jump_to_mbr(boot_drive: u8) -> ! {
     // SAFETY: `shim16` was installed at `FSEG_BASE` with a valid `boot_16_entry`.
     unsafe {
         let hdr = &*(FSEG_BASE as *const ShimHeader);
-        let entry_phys = FSEG_BASE + hdr.boot_16_entry as u64;
+        let entry_phys = FSEG_BASE as usize + usize::from(hdr.boot_16_entry);
         let entry: extern "C" fn(u8) -> ! = core::mem::transmute(entry_phys);
         entry(boot_drive)
     }

@@ -2,8 +2,11 @@
 //!
 //! - `build`:     release payload, abort audit, coreboot ROMs.
 //! - `audit`:     release payload and abort audit only.
+//! - `clippy`:    lint the selected firmware target.
 //! - `test-qemu [SCENARIO...]`: build, audit, and run QEMU scenarios
-//!   (default: all of `bios lfb syslinux native`).
+//!   (default: all scenarios supported by the selected architecture).
+//!
+//! All commands accept `--arch i686` after the command (default: x86_64).
 
 mod audit;
 mod elf;
@@ -16,7 +19,47 @@ use std::time::Duration;
 
 use qemu::Scenario;
 
+const LEGACY_SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "highmem"];
+const I686_CPU: &str = "pentium3,-mmx,-sse";
 const SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "native"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arch {
+    X86_64,
+    I686,
+}
+
+impl Arch {
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::I686 => "i686",
+        }
+    }
+
+    fn target(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-unknown-none",
+            Self::I686 => "i686-unknown-none",
+        }
+    }
+
+    fn scenarios(self) -> &'static [&'static str] {
+        match self {
+            Self::X86_64 => SCENARIOS,
+            Self::I686 => LEGACY_SCENARIOS,
+        }
+    }
+
+    fn out_dir(self, root: &Path) -> PathBuf {
+        let mut dir = images::out_dir(root);
+        if self == Self::I686 {
+            dir.push("i686");
+            std::fs::create_dir_all(&dir).expect("create i686 QEMU output directory");
+        }
+        dir
+    }
+}
 
 /// Base coreboot ROMs (see `firmware/README.md`).
 const ROMS: &[(&str, &str)] = &[
@@ -38,38 +81,65 @@ pub fn run(cmd: &mut Command) {
     assert!(status.success(), "command failed: {cmd:?}");
 }
 
-/// Release payload with `panic=immediate-abort`.
-///
-/// The flags are appended to `.cargo/config.toml`'s target rustflags with
-/// `--config` (instead of replacing them through `RUSTFLAGS`), and the build
-/// uses its own target directory so it never invalidates the normal
-/// `cargo build` cache.
-fn build_payload(root: &Path) -> PathBuf {
-    println!("==> Building crabios-coreboot (release, panic=immediate-abort)...");
-    run(Command::new("cargo").current_dir(root).args([
-        "build",
-        "--release",
-        "--target",
-        "x86_64-unknown-none",
-        "--target-dir",
-        "target/xtask",
-        "-Z",
-        "build-std=core,alloc",
-        "--config",
-        r#"target.x86_64-unknown-none.rustflags=["-Zunstable-options", "-Cpanic=immediate-abort"]"#,
-        "-p",
-        "crabios-coreboot",
-    ]));
-    root.join("target/xtask/x86_64-unknown-none/release/crabios")
+fn firmware_cargo(root: &Path, arch: Arch, command: &str, target_dir: &str) -> Command {
+    let target = arch.target();
+    let mut cargo = Command::new("cargo");
+    cargo
+        .current_dir(root)
+        .args([command, "--target", target, "--target-dir", target_dir]);
+    if arch == Arch::I686 {
+        cargo.args([
+            "-Zbuild-std=core,alloc",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ]);
+    }
+    cargo
 }
 
-fn audit(root: &Path, elf: &Path) {
-    audit::run(elf, &root.join("xtask/panic-audit-allowlist.txt"));
+/// Release payload with `panic=immediate-abort` and relocations for the audit.
+fn build_payload(root: &Path, arch: Arch) -> PathBuf {
+    let target_dir = "target/xtask";
+    let target = arch.target();
+    let mut cargo = firmware_cargo(root, arch, "build", target_dir);
+    println!("==> Building crabios-coreboot for {target} (release, panic=immediate-abort)...");
+    let extra_flags = match arch {
+        Arch::X86_64 => {
+            r#"["-Crelocation-model=static", "-Zunstable-options", "-Cpanic=immediate-abort", "-Clink-arg=--emit-relocs"]"#
+        }
+        Arch::I686 => {
+            r#"["-Crelocation-model=static", "-Ctarget-cpu=pentiumpro", "-Zunstable-options", "-Cpanic=immediate-abort", "-Clink-arg=--emit-relocs"]"#
+        }
+    };
+    cargo.args([
+        "--release",
+        "-p",
+        "crabios-coreboot",
+        "--config",
+        &format!("target.{target}.rustflags={extra_flags}"),
+    ]);
+    if arch == Arch::X86_64 {
+        cargo.arg("-Zbuild-std=core,alloc");
+    }
+    run(&mut cargo);
+    root.join(format!("{target_dir}/{target}/release/crabios"))
+}
+
+fn lint_firmware(root: &Path, arch: Arch) {
+    let mut cargo = firmware_cargo(root, arch, "clippy", "target/xtask-clippy");
+    run(cargo.args(["--workspace", "--", "--no-deps", "-D", "warnings"]));
+}
+
+fn audit(root: &Path, elf: &Path, arch: Arch) {
+    audit::run(
+        elf,
+        &root.join("xtask/panic-audit-allowlist.txt"),
+        arch.name(),
+    );
 }
 
 /// Inject the payload into each base ROM; returns `(name, rom)` pairs.
-fn pack_roms(root: &Path, elf: &Path) -> Vec<(&'static str, PathBuf)> {
-    let out_dir = images::out_dir(root);
+fn pack_roms(root: &Path, elf: &Path, arch: Arch) -> Vec<(&'static str, PathBuf)> {
+    let out_dir = arch.out_dir(root);
     ROMS.iter()
         .map(|&(name, base)| {
             let base = root.join(base);
@@ -79,19 +149,23 @@ fn pack_roms(root: &Path, elf: &Path) -> Vec<(&'static str, PathBuf)> {
                 base.display()
             );
             let rom = out_dir.join(format!("coreboot-crabios-{name}.rom"));
-            run(Command::new("zstd")
-                .args(["-q", "-d", "-f"])
-                .arg(&base)
-                .arg("-o")
-                .arg(&rom));
-            run(Command::new("cbfstool")
-                .arg(&rom)
-                .args(["add-payload", "-n", "fallback/payload", "-c", "lzma", "-f"])
-                .arg(elf));
-            println!("==> Built {}", rom.display());
+            pack_rom(&base, elf, &rom);
             (name, rom)
         })
         .collect()
+}
+
+fn pack_rom(base: &Path, elf: &Path, rom: &Path) {
+    run(Command::new("zstd")
+        .args(["-q", "-d", "-f"])
+        .arg(base)
+        .arg("-o")
+        .arg(rom));
+    run(Command::new("cbfstool")
+        .arg(rom)
+        .args(["add-payload", "-n", "fallback/payload", "-c", "lzma", "-f"])
+        .arg(elf));
+    println!("==> Built {}", rom.display());
 }
 
 fn rom<'a>(roms: &'a [(&str, PathBuf)], name: &str) -> &'a Path {
@@ -101,8 +175,8 @@ fn rom<'a>(roms: &'a [(&str, PathBuf)], name: &str) -> &'a Path {
 /// Markers printed by `bios_test.S` for a full pass.
 fn bios_markers(fb: bool) -> Vec<String> {
     let mut names = vec![
-        "MODE", "INT12", "E820", "E801", "TIMER", "KBD", "NESTED", "RSDP", "SMBIOS", "EDD",
-        "STRESS", "BOUNDS", "WRITE", "A20", "PCIBIOS", "RTC",
+        "REBOOT", "MODE", "STACK", "INT12", "E820", "E801", "TIMER", "KBD", "NESTED", "RSDP",
+        "SMBIOS", "EDD", "STRESS", "BOUNDS", "WRITE", "A20", "PCIBIOS", "RTC",
     ];
     names.push(if fb { "VBE" } else { "VGA" });
     let mut m: Vec<String> = names.iter().map(|n| format!("[T] {n} OK")).collect();
@@ -116,7 +190,7 @@ fn bios_markers(fb: bool) -> Vec<String> {
 }
 
 /// NVMe boot disk with the test program plus AHCI and USB data disks.
-fn bios_disks(root: &Path, out_dir: &Path, tag: &str) -> Vec<String> {
+fn bios_disks(root: &Path, out_dir: &Path, tag: &str, usb_controller: &str) -> Vec<String> {
     let programs = images::bios_test_programs(root, out_dir);
     let nvme = out_dir.join(format!("{tag}-nvme.img"));
     let sata = out_dir.join(format!("{tag}-sata.img"));
@@ -124,17 +198,22 @@ fn bios_disks(root: &Path, out_dir: &Path, tag: &str) -> Vec<String> {
     images::test_disk(&nvme, "NVME", Some(&programs));
     images::test_disk(&sata, "AHCI", None);
     images::test_disk(&usb, "USB", None);
-    [qemu::nvme(&nvme), qemu::ahci(&sata), qemu::usb(&usb)].concat()
+    [
+        qemu::nvme(&nvme),
+        qemu::ahci(&sata),
+        qemu::usb(&usb, usb_controller),
+    ]
+    .concat()
 }
 
-fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str) {
-    let out_dir = images::out_dir(root);
-    let s = match name {
+fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
+    let out_dir = arch.out_dir(root);
+    let mut s = match name {
         // All BIOS services from real mode; 2 MiB identity map (qemu64 CPU).
-        "bios" => Scenario {
-            name: "bios",
+        "bios" | "highmem" => Scenario {
+            name: if name == "highmem" { "highmem" } else { "bios" },
             rom: rom(roms, "text").into(),
-            args: bios_disks(root, &out_dir, "bios"),
+            args: bios_disks(root, &out_dir, name, "qemu-xhci"),
             done: "[T] ALL TESTS PASSED",
             expect: bios_markers(false),
             timeout: Duration::from_secs(120),
@@ -145,11 +224,7 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str) {
         "lfb" => Scenario {
             name: "lfb",
             rom: rom(roms, "lfb").into(),
-            args: [
-                bios_disks(root, &out_dir, "lfb"),
-                vec!["-cpu".into(), "max".into()],
-            ]
-            .concat(),
+            args: bios_disks(root, &out_dir, "lfb", "qemu-xhci"),
             done: "[T] ALL TESTS PASSED",
             expect: bios_markers(true),
             timeout: Duration::from_secs(120),
@@ -214,7 +289,38 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str) {
         }
         other => panic!("unknown scenario {other:?} (expected one of {SCENARIOS:?})"),
     };
-    qemu::run(&s, &out_dir);
+    if arch == Arch::I686 {
+        // Match the Pentium Pro integer baseline: no long mode, MMX or SSE.
+        s.args.extend(["-cpu".into(), I686_CPU.into()]);
+        s.expect
+            .push("32-bit Rust BIOS + 16-bit real-mode shim".into());
+        if matches!(name, "bios" | "lfb" | "highmem") {
+            s.expect.push("[T] FLAT32 OK".into());
+        }
+        if name == "highmem" {
+            s.args.extend(["-m".into(), "5G".into()]);
+            s.expect.push("[T] E820 HIGH OK".into());
+        }
+    } else if name == "lfb" {
+        s.args.extend(["-cpu".into(), "max".into()]);
+    }
+    let log = qemu::run(&s, &out_dir);
+    if name == "highmem" {
+        let pool = log
+            .lines()
+            .find_map(|line| line.split_once("Reserved BIOS pool: ").map(|(_, r)| r))
+            .expect("firmware must report its reserved BIOS pool");
+        let (_, end) = pool.split_once("..").expect("BIOS pool range");
+        let end = u64::from_str_radix(
+            end.split_whitespace()
+                .next()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        assert!(end <= 1u64 << 32, "i686 BIOS pool above 4 GiB: {pool}");
+    }
 
     if let Some(ppm) = &s.screendump {
         // Test output must be visible as text on the framebuffer.
@@ -235,34 +341,60 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str) {
 fn main() {
     let root = workspace_root();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map_or("test-qemu", String::as_str);
+    let mut args = args.iter().map(String::as_str);
+    let cmd = args.next().unwrap_or("test-qemu");
+    let mut args = args.peekable();
+    let arch = if args.next_if_eq(&"--arch").is_some() {
+        match args.next() {
+            Some("i686") => Arch::I686,
+            Some("x86_64") => Arch::X86_64,
+            _ => panic!("expected --arch i686 or --arch x86_64"),
+        }
+    } else {
+        Arch::X86_64
+    };
     match cmd {
+        "clippy" => {
+            assert!(args.next().is_none(), "unexpected arguments for clippy");
+            lint_firmware(&root, arch);
+        }
         "audit" => {
-            let elf = build_payload(&root);
-            audit(&root, &elf);
+            assert!(args.next().is_none(), "unexpected arguments for audit");
+            let elf = build_payload(&root, arch);
+            audit(&root, &elf, arch);
         }
         "build" => {
-            let elf = build_payload(&root);
-            audit(&root, &elf);
-            pack_roms(&root, &elf);
+            assert!(args.next().is_none(), "unexpected arguments for build");
+            let elf = build_payload(&root, arch);
+            audit(&root, &elf, arch);
+            pack_roms(&root, &elf, arch);
         }
         "test-qemu" => {
-            let elf = build_payload(&root);
-            audit(&root, &elf);
-            let roms = pack_roms(&root, &elf);
-            let selected: Vec<&str> = if args.len() > 1 {
-                args[1..].iter().map(String::as_str).collect()
+            let selected: Vec<&str> = if args.peek().is_some() {
+                args.collect()
             } else {
-                SCENARIOS.to_vec()
+                arch.scenarios().to_vec()
             };
             for name in &selected {
-                scenario(&root, &roms, name);
+                assert!(
+                    arch.scenarios().contains(name),
+                    "scenario {name:?} not supported for this build; expected one of {:?}",
+                    arch.scenarios()
+                );
+            }
+            let elf = build_payload(&root, arch);
+            audit(&root, &elf, arch);
+            let roms = pack_roms(&root, &elf, arch);
+            for name in &selected {
+                scenario(&root, &roms, name, arch);
             }
             println!(
                 "==> SUCCESS: QEMU scenarios passed: {}",
                 selected.join(", ")
             );
         }
-        other => panic!("unknown xtask command: {other} (expected build, audit or test-qemu)"),
+        other => {
+            panic!("unknown xtask command: {other} (expected build, audit, clippy or test-qemu)")
+        }
     }
 }

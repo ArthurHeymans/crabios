@@ -5,7 +5,7 @@
 //! `crabefi-drivers` via its pluggable [`crabefi_drivers::dma::PageAllocator`].
 
 #![cfg_attr(not(test), no_std)]
-#![feature(abi_x86_interrupt)]
+#![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
@@ -13,9 +13,10 @@ extern crate alloc;
 pub mod allocator;
 pub mod bios;
 pub mod bregs;
+#[cfg_attr(target_arch = "x86", path = "cpu32.rs")]
 pub mod cpu;
 pub mod dispatch;
-#[cfg(feature = "native-boot")]
+#[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
 pub mod linux_boot;
 pub mod platform;
 pub mod shim16;
@@ -25,7 +26,7 @@ use crabefi_drivers::drivers::{keyboard, pci, serial, storage};
 use crabefi_drivers::time;
 use crabefi_memmap::{MemoryRegion, RegionType};
 
-#[cfg(feature = "native-boot")]
+#[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
 pub use platform::NativeBootConfig;
 pub use platform::{
     BlockDevice, BlockDeviceInfo, BlockError, Console, ConsoleInput, DebugOutput,
@@ -75,10 +76,33 @@ fn fatal(what: core::fmt::Arguments<'_>) -> ! {
     cpu::halt_forever()
 }
 
+/// Check whether `[addr, addr + len)` is non-null and fits in `0..=max_addr`.
+pub(crate) fn phys_range_fits_within(addr: u64, len: u64, max_addr: u64) -> bool {
+    addr != 0
+        && len != 0
+        && addr
+            .checked_add(len - 1)
+            .is_some_and(|last| last <= max_addr)
+}
+
+/// Check whether `[addr, addr + len)` is non-null and addressable by this CPU.
+pub fn phys_range_fits(addr: u64, len: u64) -> bool {
+    phys_range_fits_within(addr, len, usize::MAX as u64)
+}
+
+/// Convert a physical address range to a raw pointer if it fits in the
+/// current architecture's address space.
+pub fn phys_range_to_ptr(addr: u64, len: usize) -> Option<*const u8> {
+    phys_range_fits(addr, len as u64).then_some(addr as *const u8)
+}
+
 fn init_console(console: Console) -> Option<u16> {
     match console {
         Console::None => None,
         Console::Uart(cfg) => {
+            if cfg.mmio && !phys_range_fits(cfg.baseaddr, 8 * u64::from(cfg.regwidth.max(1))) {
+                return None;
+            }
             serial::init_from_config(&cfg);
             (!cfg.mmio).then_some(cfg.baseaddr as u16)
         }
@@ -95,6 +119,9 @@ fn init_console(console: Console) -> Option<u16> {
 /// boot the first bootable MBR disk via `INT 19h`.
 ///
 /// Replaces the CPU's GDT and IDT with `crabios`'s own (see [`cpu`]).
+/// On 32-bit x86, enter in flat protected mode at CPL0 with paging disabled
+/// and A20 enabled. The 32-bit runtime can only dereference physical
+/// addresses below 4 GiB. On x86-64, use identity-mapped long mode.
 pub fn init_platform(config: PlatformConfig<'_>) -> ! {
     // 1. Console first so everything below can log; then descriptor tables
     //    so CPU exceptions are reported rather than triple-faulting.
@@ -104,7 +131,10 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
         Some(timer) => time::init_from_platform(timer),
         None => time::init(config.acpi_rsdp),
     }
-    log::info!("=== crabios starting (64-bit Rust BIOS + 16-bit real-mode shim) ===");
+    log::info!(
+        "=== crabios starting ({}-bit Rust BIOS + 16-bit real-mode shim) ===",
+        usize::BITS
+    );
 
     // 2. BIOS Data Area before anything stores state in it.
     bios::init_bda(com_port);
@@ -140,8 +170,6 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
         fatal(format_args!("cannot build the E820 map: {:?}", e));
     }
     bios::display::init(config.framebuffer);
-    #[cfg(feature = "native-boot")]
-    linux_boot::init();
     if let Some(reset) = config.reset {
         bios::int19::set_reset_handler(reset);
     }
@@ -167,7 +195,7 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
     keyboard::init();
 
     // 6. Optional direct Linux boot via `crabefi-boot` (GPT/FAT/ext4 + BLS/GRUB).
-    #[cfg(feature = "native-boot")]
+    #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
     if config.native_boot.is_some_and(|nb| nb.try_before_mbr) {
         linux_boot::try_discover_and_boot(config.acpi_rsdp, config.framebuffer.as_ref());
     }
@@ -182,6 +210,7 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
         smbios_entry: config.smbios_entry,
     };
     let (hdr, fseg_data) = match shim16::install(
+        #[cfg(target_arch = "x86_64")]
         config.pml4_phys,
         dispatch::crabios_dispatch,
         config.legacy_region,

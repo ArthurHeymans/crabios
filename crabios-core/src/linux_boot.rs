@@ -178,11 +178,6 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
 
 static BIOS_LINUX_MEMORY: BiosLinuxMemoryBackend = BiosLinuxMemoryBackend;
 
-/// Register `crabios`'s E820 memory backend with `crabefi-boot`.
-pub fn init() {
-    linux_boot::set_memory_backend(&BIOS_LINUX_MEMORY);
-}
-
 /// `path` from a boot entry made relative to the filesystem root and
 /// prefixed with `prefix` (e.g. `boot/` when scanning an ext4 root volume).
 fn boot_path(prefix: &str, path: &str) -> Option<String<128>> {
@@ -216,7 +211,7 @@ fn load_entry(
     linux: &str,
     initrds: &[impl AsRef<str>],
     options: &str,
-) -> Option<LoadedLinux> {
+) -> Option<LoadedLinux<'static>> {
     let prefix = ctx.prefix;
     let kernel = boot_path(prefix, linux)?;
     let mut initrd_paths: Vec<String<128>, { bls::MAX_INITRDS }> = Vec::new();
@@ -230,6 +225,7 @@ fn load_entry(
     log::info!("Direct Linux boot ({}): '{}' -> {}", source, title, kernel);
     linux_boot::load_linux_from_fs::<true>(
         fs,
+        &BIOS_LINUX_MEMORY,
         kernel.as_str(),
         &initrd_refs,
         options,
@@ -243,7 +239,7 @@ fn load_entry(
 
 /// Load the first working BLS (`<prefix>loader/entries`) or `grub.cfg`
 /// entry on `fs`.
-fn load_from_fs(fs: &mut dyn BootFilesystem, ctx: LoadContext<'_>) -> Option<LoadedLinux> {
+fn load_from_fs(fs: &mut dyn BootFilesystem, ctx: LoadContext<'_>) -> Option<LoadedLinux<'static>> {
     if let Ok(discovery) = bls::discover_entries_at(fs, ctx.prefix) {
         for entry in &discovery.entries {
             let loaded = load_entry(

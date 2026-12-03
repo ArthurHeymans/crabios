@@ -1,5 +1,5 @@
 # Reviewed abort sites reachable from the crabios BIOS runtime.
-# Checked by `cargo run --manifest-path xtask/Cargo.toml -- audit`; see xtask/src/audit.rs.
+# Checked by `cargo xtask audit`; see xtask/src/audit.rs.
 # Format: <count> <function>  # reason
 # Aborts are reported by the crabios IDT (#UD) instead of resetting the machine.
 
@@ -7,22 +7,11 @@
 1 <core::fmt::Formatter>::debug_struct_fields_finish  # core::fmt internals used by log formatting
 1 <crabefi_drivers::drivers::ahci::AhciController>::comreset_port_async::{closure#0}  # storage controller driver (crabefi-drivers): bounds/invariant checks
 1 <crabefi_drivers::drivers::mmio::MmioRegion>::check_access  # storage controller driver (crabefi-drivers): bounds/invariant checks
-1 <crabefi_drivers::drivers::nvme::NvmeController>::drain_cq  # storage controller driver (crabefi-drivers): bounds/invariant checks
 1 <crabefi_drivers::drivers::pci::access::AnyPciAccess as crabefi_drivers::drivers::pci::access::PciAccess>::try_read16  # PCI configuration access bounds checks (crabefi-drivers)
 1 <crabefi_drivers::drivers::pci::access::AnyPciAccess as crabefi_drivers::drivers::pci::access::PciAccess>::try_read8  # PCI configuration access bounds checks (crabefi-drivers)
 1 <crabefi_drivers::drivers::pci::access::AnyPciAccess as crabefi_drivers::drivers::pci::access::PciAccess>::try_write16  # PCI configuration access bounds checks (crabefi-drivers)
 1 <crabefi_drivers::drivers::pci::access::AnyPciAccess as pci_types::ConfigRegionAccess>::read  # PCI configuration access bounds checks (crabefi-drivers)
-1 <crabefi_drivers::drivers::pci::driver::SdhciPciDriver as crabefi_drivers::drivers::pci::driver::PciDriver>::init::{closure#0}  # storage controller driver (crabefi-drivers): bounds/invariant checks
-1 <crabefi_drivers::drivers::sdhci::SdhciController>::cmd6_transfer  # storage controller driver (crabefi-drivers): bounds/invariant checks
-1 <crabefi_drivers::drivers::sdhci::SdhciController>::read_sectors_internal  # storage controller driver (crabefi-drivers): bounds/invariant checks
-1 <crabefi_drivers::drivers::sdhci::SdhciController>::set_clock  # storage controller driver (crabefi-drivers): bounds/invariant checks
-1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::ReadOnly<crabefi_drivers::drivers::storage::with_disk_dyn::{closure#0}::{closure#0}>> as crabefi_drivers::drivers::block::BlockDevice>::read_blocks  # block request validation in crabefi-drivers storage (slice length)
-1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::ReadOnly<crabefi_drivers::drivers::storage::with_disk_dyn::{closure#0}::{closure#0}>> as crabefi_drivers::drivers::block::BlockDevice>::write_blocks  # block request validation in crabefi-drivers storage (slice length)
-1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::ReadOnly<crabefi_drivers::drivers::storage::with_disk_dyn::{closure#1}::{closure#0}>> as crabefi_drivers::drivers::block::BlockDevice>::read_blocks  # block request validation in crabefi-drivers storage (slice length)
-1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::ReadOnly<crabefi_drivers::drivers::storage::with_disk_dyn::{closure#3}::{closure#0}>> as crabefi_drivers::drivers::block::BlockDevice>::read_blocks  # block request validation in crabefi-drivers storage (slice length)
-1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::ReadOnly<crabefi_drivers::drivers::storage::with_disk_dyn::{closure#3}::{closure#0}>> as crabefi_drivers::drivers::block::BlockDevice>::write_blocks  # block request validation in crabefi-drivers storage (slice length)
 1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::UsbDisk> as crabefi_drivers::drivers::block::BlockDevice>::flush  # block request validation in crabefi-drivers storage (slice length)
-1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::UsbDisk> as crabefi_drivers::drivers::block::BlockDevice>::read_blocks  # block request validation in crabefi-drivers storage (slice length)
 1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::UsbDisk> as crabefi_drivers::drivers::block::BlockDevice>::write_blocks  # block request validation in crabefi-drivers storage (slice length)
 1 <core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <hidreport::ArrayField>::extract::{closure#0}>, core::result::Result<!, hidreport::ParserError>> as core::iter::traits::iterator::Iterator>::next  # USB HID report parsing (crabefi-drivers/hidreport)
 1 <crabefi_drivers::drivers::usb::hid_keyboard::BootKeys>::enqueue_key  # USB HID report parsing (crabefi-drivers/hidreport)
@@ -52,7 +41,6 @@
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::request_sense_with::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::scsi_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::scsi_command_with::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::transfer_blocks  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::ohci::OhciController as crabefi_drivers::drivers::usb::port::PortController>::root_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::Hub>::isolate_or_quarantine  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::Pipe>::configuration::{closure#0}::{closure#0}::{closure#0}::<i16>  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
@@ -100,7 +88,6 @@
 1 <str as core::ops::index::Index<core::ops::range::Range<usize>>>::index  # core/bit_field bounds or alignment check inlined from driver code
 1 <u32 as bit_field::BitField>::get_bits::<core::ops::range::RangeInclusive<usize>>  # core/bit_field bounds or alignment check inlined from driver code
 1 <u32 as bit_field::BitField>::set_bits::<core::ops::range::RangeInclusive<usize>>  # core/bit_field bounds or alignment check inlined from driver code
-1 crabefi_drivers::drivers::pci::enable_device  # crabefi PCI access RefCell borrow; never re-entered
 1 crabefi_drivers::drivers::pci::read_config_u16  # crabefi PCI access RefCell borrow; never re-entered
 1 crabefi_drivers::drivers::pci::read_config_u32  # crabefi PCI access RefCell borrow; never re-entered
 1 crabefi_drivers::drivers::pci::read_config_u8  # crabefi PCI access RefCell borrow; never re-entered
@@ -123,3 +110,8 @@
 1 crabios_core::bios::kbd::poll_devices  # inlined crabefi RefCell borrow (keyboard_common::DEVICES); never re-entered
 1 crabios_core::dispatch::crabios_dispatch  # inlined crabefi RefCell borrows (pci::PCI, keyboard_common::DEVICES); BIOS calls never re-enter, so they cannot be already borrowed
 1 crabefi_drivers::exec::poll_background  # crabefi async executor RefCell borrow; never re-entered
+1 <crabefi_drivers::drivers::usb::ehci::Qtd>::set_buffers  # qTD array bounds; max_transfer_len limits the DMA window to five pages
+1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::controller::UsbController>::bulk_transfer  # xHCI bulk transfer state and ring invariants
+1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::controller::UsbController>::interrupt_transfer  # xHCI interrupt transfer state and ring invariants
+1 <crabefi_drivers::drivers::usb::xhci::XhciController>::queue_bulk_trb  # xHCI bulk ring and endpoint state invariant
+1 crabefi_drivers::drivers::usb::port::buses::{closure#0}  # USB bus registry borrow invariant

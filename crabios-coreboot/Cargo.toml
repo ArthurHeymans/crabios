@@ -3,7 +3,7 @@ name = "crabios-coreboot"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "crabios as a standalone x86_64 coreboot payload"
+description = "crabios as a standalone x86 coreboot payload"
 
 [dependencies]
 crabios-core = { path = "../crabios-core", features = ["global-allocator", "xhci"] }

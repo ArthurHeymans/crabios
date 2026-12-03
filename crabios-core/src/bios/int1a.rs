@@ -1,6 +1,6 @@
 //! `INT 1Ah` Time-of-Day, RTC (CMOS) and PCI BIOS services.
 
-use crabefi_drivers::arch::x86_64::io;
+use crabefi_drivers::arch::x86::io;
 use crabefi_drivers::drivers::pci::{self, PciAddress};
 
 use crate::bregs::Bregs;
@@ -87,9 +87,10 @@ pub fn handle(regs: &mut Bregs) {
 }
 
 fn cmos_read(reg: u8) -> u8 {
-    // SAFETY: CMOS index/data ports; bit 7 of the index keeps NMI enabled state.
+    // SAFETY: The shim has gated NMI. Keep it gated when selecting the
+    // register; the shim restores the caller's CMOS port state on return.
     unsafe {
-        io::outb(0x70, reg);
+        io::outb(0x70, reg | 0x80);
         io::inb(0x71)
     }
 }
@@ -97,7 +98,7 @@ fn cmos_read(reg: u8) -> u8 {
 fn cmos_write(reg: u8, val: u8) {
     // SAFETY: as above.
     unsafe {
-        io::outb(0x70, reg);
+        io::outb(0x70, reg | 0x80);
         io::outb(0x71, val);
     }
 }

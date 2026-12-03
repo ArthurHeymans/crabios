@@ -4,17 +4,19 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg_attr(target_arch = "x86", path = "entry_pm.rs")]
 mod entry32;
-mod tables;
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
-use crabefi_drivers::arch::x86_64::io;
+use crabefi_drivers::arch::x86::io;
 use crabefi_drivers::drivers::serial;
 use crabios_core::{Console, PlatformConfig, ResetHandler, SerialConfig};
+use crabios_coreboot::tables;
 
 unsafe extern "C" {
+    #[cfg(target_arch = "x86_64")]
     static PML4: u8;
     static __firmware_start: u8;
     static __firmware_end: u8;
@@ -85,18 +87,22 @@ const DEFAULT_SERIAL: SerialConfig = SerialConfig {
 };
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
+pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
 
     // `init_platform` initializes the console and timer, then logs (and
     // halts) if the memory map turns out to be unusable.
-    let cb = tables::parse_tables(coreboot_table_hint);
-    let ecam = cb.acpi_rsdp.map(tables::mcfg_regions).unwrap_or_default();
+    // SAFETY: coreboot supplied the table pointer and referenced tables in
+    // identity-mapped memory; the fallback scan uses fixed BIOS locations.
+    let cb = unsafe { tables::parse_tables(coreboot_table_hint as u64) };
+    let ecam = cb
+        .acpi_rsdp
+        .map(|addr| unsafe { tables::mcfg_regions(addr) })
+        .unwrap_or_default();
 
     let fw_start = (&raw const __firmware_start) as u64;
     let fw_end = (&raw const __firmware_end) as u64;
-    let pml4_phys = (&raw const PML4) as u64;
 
     let mut no_platform_blocks: [&mut dyn crabios_core::BlockDevice; 0] = [];
     let config = PlatformConfig {
@@ -104,7 +110,8 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
         timer: None,
         console: Console::Uart(cb.serial.unwrap_or(DEFAULT_SERIAL)),
         firmware_region: (fw_start, fw_end),
-        pml4_phys,
+        #[cfg(target_arch = "x86_64")]
+        pml4_phys: (&raw const PML4) as u64,
         framebuffer: cb.framebuffer,
         pci_ecam_regions: &ecam,
         block_devices: &mut no_platform_blocks,
@@ -112,6 +119,7 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
         smbios_entry: cb.smbios_entry,
         legacy_region: None,
         reset: Some(&RESET),
+        #[cfg(target_arch = "x86_64")]
         native_boot: Some(crabios_core::NativeBootConfig {
             try_before_mbr: true,
         }),

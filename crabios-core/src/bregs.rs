@@ -1,8 +1,11 @@
-//! Register frame passed between the 16-bit BIOS shim and 64-bit Rust handlers.
+//! Register frame passed between the 16-bit BIOS shim and Rust handlers.
 //!
-//! The shim builds this frame on the *caller's* real-mode stack (see
-//! `shim16.S`, `common_int`), directly below the `IP, CS, FLAGS` interrupt
-//! frame, and passes its linear address to [`crate::dispatch::crabios_dispatch`].
+//! The shim builds this frame on the *caller's* real-mode stack, including
+//! the `IP, CS, FLAGS` interrupt frame (see `shim16.S`, `common_int`), then
+//! stages an aligned copy at the top of crabios's reserved dispatch stack
+//! before calling [`crate::dispatch::crabios_dispatch`].
+//! The staged copy is written back to the caller's stack before returning to
+//! real mode (including before yielding with interrupts enabled).
 //! Because every invocation gets its own frame, BIOS calls made from inside a
 //! hardware interrupt handler (e.g. a hooked `INT 1Ch`) or while another call
 //! is yielding do not clobber each other's state.

@@ -1,10 +1,8 @@
-/* Standalone x86_64 coreboot payload for crabios.
+/* Standalone x86 coreboot payload for crabios (ELF32 or ELF64).
  *
  * Linked at 32 MiB (0x0200_0000) so low memory (< 16 MiB) stays completely
  * free for legacy real-mode bootloaders and Linux kernels loaded at 1 MiB.
  */
-OUTPUT_FORMAT("elf64-x86-64")
-OUTPUT_ARCH(i386:x86-64)
 ENTRY(_start)
 
 PHDRS {
@@ -61,5 +59,5 @@ SECTIONS {
     .strtab 0 : { *(.strtab) }
     .shstrtab 0 : { *(.shstrtab) }
 
-    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.debug*) *(.dynamic) *(.dynsym) *(.dynstr) *(.gnu.hash) *(.hash) *(.rela.*) }
+    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.debug*) *(.dynamic) *(.dynsym) *(.dynstr) *(.gnu.hash) *(.hash) *(.rel.*) *(.rela.*) }
 }

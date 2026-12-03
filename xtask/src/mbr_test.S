@@ -11,9 +11,11 @@ _start:
     xorw %ax, %ax
     movw %ax, %ds
     movw %ax, %es
+    cmpl $0x7C00, %esp
+    jne 1f
     movw $0x9000, %ax                   /* stage 2 is loaded up to 0x7C00 */
     movw %ax, %ss
-    movw $0xF000, %sp
+    movl $0xF000, %esp
     sti
 
     pushw %dx
@@ -42,7 +44,7 @@ _start:
 .align 4
 dap: .byte 16, 0; .word 59, 0x0600, 0x0000; .quad 1
 
-msg_fail: .asciz "[T] FAIL: stage 2 load\r\n"
+msg_fail: .asciz "[T] FAIL: MBR stack or stage 2 load\r\n"
 
 .org 510
 .word 0xAA55
