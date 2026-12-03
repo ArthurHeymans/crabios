@@ -1,0 +1,21 @@
+[package]
+name = "crabios-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "A platform-agnostic legacy x86 BIOS library in Rust"
+
+[features]
+default = ["xhci"]
+xhci = ["crabefi-drivers/xhci"]
+global-allocator = []
+
+[dependencies]
+crabefi-drivers = { workspace = true }
+crabefi-memmap = { workspace = true }
+heapless = { workspace = true }
+linked_list_allocator = { workspace = true }
+log = { workspace = true }
+spin = { workspace = true }
+x86_64 = { workspace = true }
+zerocopy = { workspace = true }

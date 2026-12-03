@@ -1,0 +1,32 @@
+[workspace]
+members = [
+    "crabios-core",
+    "crabios-coreboot",
+]
+exclude = [
+    "xtask",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+crabefi-drivers = { path = "../CrabEFI-crabios/crabefi-drivers" }
+crabefi-memmap = { path = "../CrabEFI-crabios/crabefi-memmap" }
+log = "0.4"
+spin = "0.12"
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+linked_list_allocator = { version = "0.10.6", default-features = false, features = ["use_spin"] }
+heapless = "0.9"
+x86_64 = "0.15"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "z"
+codegen-units = 1
