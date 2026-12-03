@@ -135,6 +135,9 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
     let Some(rsdp_bytes) = read_at::<[u8; 36]>(rsdp) else {
         return out;
     };
+    if &rsdp_bytes[..8] != b"RSD PTR " {
+        return out;
+    }
     let rev = rsdp_bytes[15];
     let xsdt = u64::from_le_bytes(rsdp_bytes[24..32].try_into().unwrap_or_default());
     let (sdt, entry_size) = if rev >= 2 && xsdt != 0 {
@@ -145,6 +148,9 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
             4,
         )
     };
+    if sdt == 0 {
+        return out;
+    }
     let Some(len) = read_at::<[u8; 8]>(sdt).map(|h| u32::from_le_bytes([h[4], h[5], h[6], h[7]]))
     else {
         return out;
@@ -303,7 +309,7 @@ pub fn parse_tables(hint: u64) -> CorebootTables {
                         });
                     }
                 }
-                LB_TAG_SERIAL => {
+                LB_TAG_SERIAL if rec_size as usize >= core::mem::size_of::<LbSerial>() => {
                     if let Some(ser) = read_at::<LbSerial>(cursor) {
                         out.serial = Some(SerialConfig {
                             mmio: ser.kind.get() == LB_SERIAL_TYPE_MEMORY_MAPPED,
@@ -319,7 +325,7 @@ pub fn parse_tables(hint: u64) -> CorebootTables {
                         out.acpi_rsdp = Some(fwd.forward.get());
                     }
                 }
-                LB_TAG_CBMEM_ENTRY => {
+                LB_TAG_CBMEM_ENTRY if rec_size as usize >= core::mem::size_of::<LbCbmemEntry>() => {
                     if let Some(e) = read_at::<LbCbmemEntry>(cursor) {
                         match e.id.get() {
                             CBMEM_ID_SMBIOS => {

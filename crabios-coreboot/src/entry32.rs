@@ -19,6 +19,7 @@ global_asm!(
 .global _start
 _start:
     cli
+    cld
 
     // Save coreboot table pointer (ESI/EDI/EBP survive CPUID).
     mov esi, [esp + 4]

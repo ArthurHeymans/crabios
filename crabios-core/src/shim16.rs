@@ -131,18 +131,18 @@ fn read_rsdp(addr: u64) -> Option<&'static [u8]> {
     if &head[..8] != b"RSD PTR " || !checksum_ok(head) {
         return None;
     }
-    let len = if head[15] >= 2 {
+    if head[15] >= 2 {
         // SAFETY: ACPI 2.0+ RSDPs are 36 bytes; length is at offset 20.
         let len = unsafe { core::ptr::read_unaligned((addr + 20) as *const u32) } as usize;
         if !(36..=64).contains(&len) {
             return None;
         }
-        len
+        // SAFETY: `len` bytes were validated above.
+        let full = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+        checksum_ok(full).then_some(full)
     } else {
-        20
-    };
-    // SAFETY: `len` bytes were validated above.
-    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+        Some(head)
+    }
 }
 
 /// Read and validate an SMBIOS 2.x (`_SM_`) or 3.x (`_SM3_`) entry point.

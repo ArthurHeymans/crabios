@@ -454,6 +454,15 @@ test_a20:
     movb $0x22, 0x8000
     cmpb $0x11, %fs:0x8010
     jne fail
+    /* Even when 0x100000 holds ~[0x00000], a BIOS call must see A20 enabled. */
+    movb 0x0000, %al
+    notb %al
+    movb %al, %fs:0x0010
+    movw $0x2402, %ax
+    int $0x15
+    jc fail
+    cmpb $1, %al
+    jne fail
     call pass
 
 /* ---- PCI BIOS -------------------------------------------------------- */

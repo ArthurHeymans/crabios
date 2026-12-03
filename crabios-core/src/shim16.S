@@ -201,15 +201,18 @@ common_int:
     decw %ax
     movw %ax, %es
     movb 0x0000, %al
+    cmpb %es:0x0010, %al
+    jne 1f                              /* bytes differ -> A20 is enabled */
     movb %al, %ah
     notb %al
     movb %al, 0x0000
     cmpb %es:0x0010, %al
     movb %ah, 0x0000
-    movw $2, %ax                        /* mov leaves the flags intact */
-    jne 1f
-    xorw %ax, %ax
 1:
+    movw $2, %ax                        /* mov leaves the flags intact */
+    jne 2f
+    xorw %ax, %ax
+2:
     pushw %ax                           /* Bregs.a20 */
 
 redispatch:
