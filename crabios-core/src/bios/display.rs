@@ -42,8 +42,8 @@ const VGA_PALETTE: [(u8, u8, u8); 16] = [
 #[repr(C)]
 #[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct VbeInfoHeader {
-    pub signature: [u8; 4],      // "VESA"
-    pub version: U16,            // 0x0200
+    pub signature: [u8; 4], // "VESA"
+    pub version: U16,       // 0x0200
     pub oem_str_off: U16,
     pub oem_str_seg: U16,
     pub capabilities: U32,
@@ -427,7 +427,11 @@ fn draw_fb_cell(fb: &FramebufferConfig, row: usize, col: usize, ch: u8, attr: u8
     let y0 = (row * 16) as u32;
     for (gy, &bits) in glyph.iter().enumerate() {
         for gx in 0..8u32 {
-            let color = if (bits & (1 << (7 - gx))) != 0 { fg } else { bg };
+            let color = if (bits & (1 << (7 - gx))) != 0 {
+                fg
+            } else {
+                bg
+            };
             put_pixel(fb, x0 + gx, y0 + (gy as u32) * 2, color);
             put_pixel(fb, x0 + gx, y0 + (gy as u32) * 2 + 1, color);
         }

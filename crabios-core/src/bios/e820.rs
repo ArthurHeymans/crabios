@@ -82,18 +82,18 @@ fn reserve_range(entries: &mut Vec<E820Entry, 64>, res_start: u64, res_end: u64)
             let _ = updated.push(E820Entry::new(res_end, e_end - res_end, E820_RAM));
         }
     }
-    let _ = updated.push(E820Entry::new(res_start, res_end - res_start, E820_RESERVED));
+    let _ = updated.push(E820Entry::new(
+        res_start,
+        res_end - res_start,
+        E820_RESERVED,
+    ));
     sort_entries(&mut updated);
     *entries = updated;
 }
 
 /// Build the E820 table from the platform memory map, reserving low BIOS areas,
 /// `firmware_region`, and `bios_pool`.
-pub fn init(
-    platform_map: &[MemoryRegion],
-    firmware_region: (u64, u64),
-    bios_pool: (u64, u64),
-) {
+pub fn init(platform_map: &[MemoryRegion], firmware_region: (u64, u64), bios_pool: (u64, u64)) {
     let mut entries: Vec<E820Entry, 64> = Vec::new();
     for region in platform_map {
         if region.size == 0 {
@@ -141,7 +141,7 @@ pub fn extended_mem_kib_below_16m() -> u16 {
     let mut bytes = 0u64;
     for e in map.iter() {
         let base = e.base.get();
-        if e.kind.get() == E820_RAM && base >= 0x0010_0000 && base < 0x0100_0000 {
+        if e.kind.get() == E820_RAM && (0x0010_0000..0x0100_0000).contains(&base) {
             let end = base.saturating_add(e.length.get()).min(0x0100_0000);
             bytes = bytes.saturating_add(end.saturating_sub(base));
         }

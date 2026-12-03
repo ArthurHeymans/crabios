@@ -13,10 +13,10 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
-crabefi-boot = { path = "../CrabEFI-crabios/crabefi-boot" }
-crabefi-drivers = { path = "../CrabEFI-crabios/crabefi-drivers" }
-crabefi-memmap = { path = "../CrabEFI-crabios/crabefi-memmap" }
-crabefi-ui = { path = "../CrabEFI-crabios/crabefi-ui" }
+crabefi-boot = { git = "https://github.com/ArthurHeymans/CrabEFI", branch = "crabios-shared-crates" }
+crabefi-drivers = { git = "https://github.com/ArthurHeymans/CrabEFI", branch = "crabios-shared-crates" }
+crabefi-memmap = { git = "https://github.com/ArthurHeymans/CrabEFI", branch = "crabios-shared-crates" }
+crabefi-ui = { git = "https://github.com/ArthurHeymans/CrabEFI", branch = "crabios-shared-crates" }
 log = "0.4"
 spin = "0.12"
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

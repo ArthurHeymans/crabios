@@ -55,10 +55,7 @@ impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
     fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError> {
         let mut regions: Vec<MemoryRegion, 64> = Vec::new();
         let mut idx = 0usize;
-        loop {
-            let Some((entry, next)) = e820::get(idx) else {
-                break;
-            };
+        while let Some((entry, next)) = e820::get(idx) {
             let region_type = match entry.kind.get() {
                 e820::E820_RAM => RegionType::Ram,
                 e820::E820_ACPI => RegionType::AcpiReclaimable,
@@ -109,10 +106,7 @@ impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
 
         let mut best: Option<u64> = None;
         let mut idx = 0usize;
-        loop {
-            let Some((entry, next)) = e820::get(idx) else {
-                break;
-            };
+        while let Some((entry, next)) = e820::get(idx) {
             if entry.kind.get() == e820::E820_RAM {
                 let r_start = entry.base.get().max(*range.start());
                 let r_end = entry

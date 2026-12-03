@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Check formatting
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path xtask/Cargo.toml -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Run Clippy (firmware + xtask)
+        run: |
+          cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
+          cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+
+  driver-and-boot-tests:
+    name: Shared driver & boot unit tests (crabefi-drivers + crabefi-boot)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Checkout shared CrabEFI crates
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ArthurHeymans/CrabEFI
+          ref: crabios-shared-crates
+          path: .crabefi
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Run crabefi-drivers & crabefi-boot unit tests
+        working-directory: .crabefi
+        run: |
+          cargo test -p crabefi-drivers --features "xhci ui"
+          cargo test -p crabefi-boot --features ext4
+
+  qemu-and-panic-audit:
+    name: Panic-free audit & QEMU Q35 + coreboot test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Install QEMU, zstd, and cbfstool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 zstd coreboot-utils binutils
+      - name: Build, verify panic-free BIOS runtime, and boot in QEMU Q35
+        run: |
+          cargo run --manifest-path xtask/Cargo.toml -- test-qemu

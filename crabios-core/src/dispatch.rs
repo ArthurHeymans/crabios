@@ -1,6 +1,6 @@
 //! 64-bit BIOS interrupt dispatcher invoked by the 16-bit shim trampoline.
 
-use crate::bios::{int10, int13, int15, int16, int19, int1a};
+use crate::bios::{int1a, int10, int13, int15, int16, int19};
 use crate::bregs::Bregs;
 
 /// Entry point called by `shim16.S` in 64-bit Long Mode.

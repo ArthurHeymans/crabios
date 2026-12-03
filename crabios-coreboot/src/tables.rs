@@ -174,7 +174,9 @@ pub fn parse_tables(hint: u64) -> CorebootTables {
                         entry_off += entry_size;
                     }
                 }
-                LB_TAG_FRAMEBUFFER if rec_size as usize >= core::mem::size_of::<LbFramebuffer>() => {
+                LB_TAG_FRAMEBUFFER
+                    if rec_size as usize >= core::mem::size_of::<LbFramebuffer>() =>
+                {
                     let fb_bytes = unsafe {
                         core::slice::from_raw_parts(
                             cursor as *const u8,

@@ -26,7 +26,8 @@ fn com1_try_read() -> Option<u8> {
 #[unsafe(no_mangle)]
 fn crabios_driver_poll_key() -> Option<u16> {
     crabefi_drivers::exec::poll_background();
-    if let Some((scancode, unicode_char)) = crabefi_drivers::drivers::keyboard_common::try_read_key()
+    if let Some((scancode, unicode_char)) =
+        crabefi_drivers::drivers::keyboard_common::try_read_key()
     {
         let ascii = if unicode_char <= 0x7F {
             unicode_char as u8

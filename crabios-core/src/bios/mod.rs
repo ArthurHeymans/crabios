@@ -55,7 +55,7 @@ pub fn init_ivt_and_bda(hdr: &ShimHeader, num_hard_disks: u8) {
 
         // Populate essential BDA fields:
         // +0x00: COM1 base port (0x3F8)
-        core::ptr::write_volatile((BDA_PHYS + 0x00) as *mut u16, 0x03F8);
+        core::ptr::write_volatile(BDA_PHYS as *mut u16, 0x03F8);
         // +0x0E: EBDA segment (0x9FC0)
         core::ptr::write_volatile((BDA_PHYS + 0x0E) as *mut u16, EBDA_SEG);
         // +0x10: Equipment list (1 serial port, 80x25 color video, FPU)

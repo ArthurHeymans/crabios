@@ -10,7 +10,9 @@ fn workspace_root() -> PathBuf {
 }
 
 fn run(cmd: &mut Command) {
-    let status = cmd.status().unwrap_or_else(|e| panic!("failed to run {:?}: {}", cmd, e));
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {:?}: {}", cmd, e));
     assert!(status.success(), "command failed: {:?}", cmd);
 }
 
@@ -33,7 +35,11 @@ fn audit_bios_runtime_panic_free(elf: &Path) {
         .arg(elf)
         .output()
         .expect("failed to run objdump");
-    assert!(output.status.success(), "objdump failed on {}", elf.display());
+    assert!(
+        output.status.success(),
+        "objdump failed on {}",
+        elf.display()
+    );
     let disasm = String::from_utf8_lossy(&output.stdout);
 
     let mut cur_fn = String::new();
@@ -74,8 +80,7 @@ fn audit_bios_runtime_panic_free(elf: &Path) {
             violations.push(format!("{cur_fn}: ud2 trap ({trimmed})"));
             continue;
         }
-        if TRANSFER_MNEMONICS.contains(&mnemonic)
-            && PANIC_TARGETS.iter().any(|t| insn.contains(t))
+        if TRANSFER_MNEMONICS.contains(&mnemonic) && PANIC_TARGETS.iter().any(|t| insn.contains(t))
         {
             violations.push(format!("{cur_fn}: panic transfer ({trimmed})"));
         }
@@ -98,7 +103,9 @@ fn audit_bios_runtime_panic_free(elf: &Path) {
 }
 
 fn build_rom(root: &Path) -> PathBuf {
-    println!("==> Building crabios-coreboot (release, panic=immediate-abort, x86_64-unknown-none)...");
+    println!(
+        "==> Building crabios-coreboot (release, panic=immediate-abort, x86_64-unknown-none)..."
+    );
     run(Command::new("cargo")
         .current_dir(root)
         .env(
@@ -118,10 +125,8 @@ fn build_rom(root: &Path) -> PathBuf {
 
     let elf = root.join("target/x86_64-unknown-none/release/crabios");
     audit_bios_runtime_panic_free(&elf);
-    let base_rom_zst = root
-        .parent()
-        .unwrap()
-        .join("CrabEFI-crabios/firmware/coreboot-qemu-q35.rom.zst");
+
+    let base_rom_zst = root.join("firmware/coreboot-qemu-q35.rom.zst");
     assert!(
         base_rom_zst.exists(),
         "missing base coreboot ROM at {}",
@@ -157,7 +162,10 @@ fn build_test_disk(root: &Path) -> PathBuf {
     let disk_img = out_dir.join("test-disk.img");
 
     println!("==> Assembling 16-bit real-mode MBR test sector...");
-    run(Command::new("as").args(["--32", "-o"]).arg(&mbr_obj).arg(&mbr_src));
+    run(Command::new("as")
+        .args(["--32", "-o"])
+        .arg(&mbr_obj)
+        .arg(&mbr_src));
     run(Command::new("ld")
         .args(["-m", "elf_i386", "-Ttext", "0x7C00", "-o"])
         .arg(&mbr_elf)
@@ -168,7 +176,12 @@ fn build_test_disk(root: &Path) -> PathBuf {
         .arg(&mbr_bin));
 
     let mbr = fs::read(&mbr_bin).unwrap();
-    assert_eq!(mbr.len(), 512, "MBR must be exactly 512 bytes, got {}", mbr.len());
+    assert_eq!(
+        mbr.len(),
+        512,
+        "MBR must be exactly 512 bytes, got {}",
+        mbr.len()
+    );
 
     // Build a 1 MiB raw NVMe disk image: LBA 0 = MBR, LBA 1 = NVMe magic string.
     let mut disk = vec![0u8; 1024 * 1024];
@@ -196,8 +209,10 @@ fn test_qemu(root: &Path) {
     let output = Command::new("timeout")
         .args(["15", "qemu-system-x86_64"])
         .args([
-            "-M", "q35",
-            "-m", "512M",
+            "-M",
+            "q35",
+            "-m",
+            "512M",
             "-nographic",
             "-no-reboot",
             "-bios",
@@ -249,7 +264,9 @@ fn test_qemu(root: &Path) {
 
 fn main() {
     let root = workspace_root();
-    let cmd = std::env::args().nth(1).unwrap_or_else(|| "test-qemu".to_string());
+    let cmd = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "test-qemu".to_string());
     match cmd.as_str() {
         "build" => {
             let rom = build_rom(&root);

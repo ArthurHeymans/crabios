@@ -86,7 +86,10 @@ static BIOS_PAGE_ALLOCATOR: BiosPageAllocator = BiosPageAllocator {
 /// Initialize the reserved BIOS heap and DMA page pool at `pool_base`
 /// (must be 4 KiB-aligned, below 4 GiB, and marked reserved in E820).
 pub fn init(pool_base: u64) {
-    assert!(pool_base % PAGE_SIZE == 0, "BIOS pool must be page-aligned");
+    assert!(
+        pool_base.is_multiple_of(PAGE_SIZE),
+        "BIOS pool must be page-aligned"
+    );
 
     #[cfg(feature = "global-allocator")]
     unsafe {

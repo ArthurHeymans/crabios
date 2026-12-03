@@ -33,11 +33,7 @@ pub use platform::{
 
 /// Select a 4 KiB-aligned `size`-byte reserved pool below 4 GiB that avoids
 /// low memory (< 16 MiB) and `firmware_region`.
-fn find_reserved_pool(
-    memory_map: &[MemoryRegion],
-    firmware_region: (u64, u64),
-    size: u64,
-) -> u64 {
+fn find_reserved_pool(memory_map: &[MemoryRegion], firmware_region: (u64, u64), size: u64) -> u64 {
     const MIN_BASE: u64 = 0x0100_0000; // Keep first 16 MiB free for bootloaders/kernels.
     const MAX_END: u64 = 0x1_0000_0000; // Stay below 4 GiB for 32-bit DMA & trampoline.
 
@@ -56,10 +52,7 @@ fn find_reserved_pool(
             continue;
         }
         // Check sub-ranges outside `firmware_region`.
-        let candidates = [
-            (r_start, r_end.min(fw_start)),
-            (r_start.max(fw_end), r_end),
-        ];
+        let candidates = [(r_start, r_end.min(fw_start)), (r_start.max(fw_end), r_end)];
         for (c_start, c_end) in candidates {
             if c_end <= c_start || c_end - c_start < size {
                 continue;

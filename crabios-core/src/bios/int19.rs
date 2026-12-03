@@ -14,7 +14,11 @@ pub fn boot_first_disk() -> ! {
     for idx in 0..count {
         let drive = 0x80 + idx;
         if let Err(err) = int13::read_lba(drive, 0, 1, MBR_LOAD_ADDR) {
-            log::warn!("Drive {:#04x}: failed to read LBA 0 (err={:#04x})", drive, err);
+            log::warn!(
+                "Drive {:#04x}: failed to read LBA 0 (err={:#04x})",
+                drive,
+                err
+            );
             continue;
         }
 

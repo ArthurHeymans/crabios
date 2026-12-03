@@ -74,14 +74,10 @@ pub fn install(pml4_phys: u64, dispatch_fn: extern "C" fn(u32, &mut Bregs)) -> S
 
     // SAFETY: 0xF0000 is identity-mapped writable F-segment shadow RAM.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            SHIM16_BIN.as_ptr(),
-            FSEG_BASE as *mut u8,
-            SHIM16_BIN.len(),
-        );
+        core::ptr::copy_nonoverlapping(SHIM16_BIN.as_ptr(), FSEG_BASE as *mut u8, SHIM16_BIN.len());
 
-        let stack_top = (&raw mut DISPATCH_STACK as *mut u8)
-            .add(core::mem::size_of::<DispatchStack>()) as u64;
+        let stack_top =
+            (&raw mut DISPATCH_STACK as *mut u8).add(core::mem::size_of::<DispatchStack>()) as u64;
 
         let hdr = FSEG_BASE as *mut ShimHeader;
         (*hdr).cr3 = pml4_phys;
