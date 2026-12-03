@@ -1,6 +1,28 @@
-use std::fs;
+//! Build, audit and test tasks for crabios.
+//!
+//! - `build`:     release payload, abort audit, coreboot ROMs.
+//! - `audit`:     release payload and abort audit only.
+//! - `test-qemu [SCENARIO...]`: build, audit, and run QEMU scenarios
+//!   (default: all of `bios lfb syslinux native`).
+
+mod audit;
+mod elf;
+mod images;
+mod qemu;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
+
+use qemu::Scenario;
+
+const SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "native"];
+
+/// Base coreboot ROMs (see `firmware/README.md`).
+const ROMS: &[(&str, &str)] = &[
+    ("text", "firmware/coreboot-qemu-q35.rom.zst"),
+    ("lfb", "firmware/coreboot-qemu-q35-lfb.rom.zst"),
+];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -9,270 +31,238 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn run(cmd: &mut Command) {
+pub fn run(cmd: &mut Command) {
     let status = cmd
         .status()
-        .unwrap_or_else(|e| panic!("failed to run {:?}: {}", cmd, e));
-    assert!(status.success(), "command failed: {:?}", cmd);
+        .unwrap_or_else(|e| panic!("failed to run {cmd:?}: {e} (is it installed?)"));
+    assert!(status.success(), "command failed: {cmd:?}");
 }
 
-fn audit_bios_runtime_panic_free(elf: &Path) {
-    const PANIC_TARGETS: &[&str] = &[
-        "rust_begin_unwind",
-        "panicking",
-        "panic_",
-        "unwrap_failed",
-        "expect_failed",
-        "slice_index_fail",
-        "len_mismatch_fail",
-        "handle_alloc_error",
-        "crabios_panic_is_possible",
+/// Release payload with `panic=immediate-abort`.
+///
+/// The flags are appended to `.cargo/config.toml`'s target rustflags with
+/// `--config` (instead of replacing them through `RUSTFLAGS`), and the build
+/// uses its own target directory so it never invalidates the normal
+/// `cargo build` cache.
+fn build_payload(root: &Path) -> PathBuf {
+    println!("==> Building crabios-coreboot (release, panic=immediate-abort)...");
+    run(Command::new("cargo").current_dir(root).args([
+        "build",
+        "--release",
+        "--target",
+        "x86_64-unknown-none",
+        "--target-dir",
+        "target/xtask",
+        "-Z",
+        "build-std=core,alloc",
+        "--config",
+        r#"target.x86_64-unknown-none.rustflags=["-Zunstable-options", "-Cpanic=immediate-abort"]"#,
+        "-p",
+        "crabios-coreboot",
+    ]));
+    root.join("target/xtask/x86_64-unknown-none/release/crabios")
+}
+
+fn audit(root: &Path, elf: &Path) {
+    audit::run(elf, &root.join("xtask/panic-audit-allowlist.txt"));
+}
+
+/// Inject the payload into each base ROM; returns `(name, rom)` pairs.
+fn pack_roms(root: &Path, elf: &Path) -> Vec<(&'static str, PathBuf)> {
+    let out_dir = images::out_dir(root);
+    ROMS.iter()
+        .map(|&(name, base)| {
+            let base = root.join(base);
+            assert!(
+                base.exists(),
+                "missing base coreboot ROM {}",
+                base.display()
+            );
+            let rom = out_dir.join(format!("coreboot-crabios-{name}.rom"));
+            run(Command::new("zstd")
+                .args(["-q", "-d", "-f"])
+                .arg(&base)
+                .arg("-o")
+                .arg(&rom));
+            run(Command::new("cbfstool")
+                .arg(&rom)
+                .args(["add-payload", "-n", "fallback/payload", "-c", "lzma", "-f"])
+                .arg(elf));
+            println!("==> Built {}", rom.display());
+            (name, rom)
+        })
+        .collect()
+}
+
+fn rom<'a>(roms: &'a [(&str, PathBuf)], name: &str) -> &'a Path {
+    &roms.iter().find(|(n, _)| *n == name).unwrap().1
+}
+
+/// Markers printed by `bios_test.S` for a full pass.
+fn bios_markers(fb: bool) -> Vec<String> {
+    let mut names = vec![
+        "MODE", "INT12", "E820", "E801", "TIMER", "KBD", "NESTED", "RSDP", "SMBIOS", "EDD",
+        "STRESS", "BOUNDS", "WRITE", "A20", "PCIBIOS", "RTC",
     ];
-    const TRANSFER_MNEMONICS: &[&str] = &["call", "callq", "jmp", "jmpq"];
+    names.push(if fb { "VBE" } else { "VGA" });
+    let mut m: Vec<String> = names.iter().map(|n| format!("[T] {n} OK")).collect();
+    if !fb {
+        m.push("[T] VBE NONE".into());
+    }
+    for disk in ["NVME", "AHCI", "USB"] {
+        m.push(format!("[T] DISK {disk} OK"));
+    }
+    m
+}
 
-    let output = Command::new("objdump")
-        .args(["-d", "--demangle"])
-        .arg(elf)
-        .output()
-        .expect("failed to run objdump");
-    assert!(
-        output.status.success(),
-        "objdump failed on {}",
-        elf.display()
-    );
-    let disasm = String::from_utf8_lossy(&output.stdout);
+/// NVMe boot disk with the test program plus AHCI and USB data disks.
+fn bios_disks(root: &Path, out_dir: &Path, tag: &str) -> Vec<String> {
+    let programs = images::bios_test_programs(root, out_dir);
+    let nvme = out_dir.join(format!("{tag}-nvme.img"));
+    let sata = out_dir.join(format!("{tag}-sata.img"));
+    let usb = out_dir.join(format!("{tag}-usb.img"));
+    images::test_disk(&nvme, "NVME", Some(&programs));
+    images::test_disk(&sata, "AHCI", None);
+    images::test_disk(&usb, "USB", None);
+    [qemu::nvme(&nvme), qemu::ahci(&sata), qemu::usb(&usb)].concat()
+}
 
-    let mut cur_fn = String::new();
-    let mut in_bios_runtime = false;
-    let mut audited_fns = 0usize;
-    let mut violations = Vec::new();
-
-    for line in disasm.lines() {
-        let trimmed = line.trim();
-        if trimmed.ends_with(">:")
-            && let Some((_, rest)) = trimmed.split_once('<')
-            && let Some((name, _)) = rest.rsplit_once(">:")
-        {
-            cur_fn = name.to_string();
-            in_bios_runtime = cur_fn.contains("crabios_core::bios::")
-                || cur_fn.contains("crabios_core::dispatch::")
-                || cur_fn.contains("crabios_core::bregs::");
-            if in_bios_runtime {
-                audited_fns += 1;
+fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str) {
+    let out_dir = images::out_dir(root);
+    let s = match name {
+        // All BIOS services from real mode; 2 MiB identity map (qemu64 CPU).
+        "bios" => Scenario {
+            name: "bios",
+            rom: rom(roms, "text").into(),
+            args: bios_disks(root, &out_dir, "bios"),
+            done: "[T] ALL TESTS PASSED",
+            expect: bios_markers(false),
+            timeout: Duration::from_secs(120),
+            screendump: None,
+        },
+        // Linear framebuffer + VBE, text rendered to the framebuffer, and the
+        // 1 GiB-page identity map (`-cpu max` has pdpe1gb).
+        "lfb" => Scenario {
+            name: "lfb",
+            rom: rom(roms, "lfb").into(),
+            args: [
+                bios_disks(root, &out_dir, "lfb"),
+                vec!["-cpu".into(), "max".into()],
+            ]
+            .concat(),
+            done: "[T] ALL TESTS PASSED",
+            expect: bios_markers(true),
+            timeout: Duration::from_secs(120),
+            screendump: Some(out_dir.join("lfb.ppm")),
+        },
+        // A real bootloader: SYSLINUX from a FAT superfloppy. It only tries
+        // the (missing) default kernel once `TIMEOUT 10` expires, which needs
+        // the BIOS timer to tick.
+        "syslinux" => {
+            let disk = out_dir.join("syslinux.img");
+            images::syslinux_disk(
+                &disk,
+                "SAY CRABIOS_SYSLINUX_SAY\nPROMPT 1\nTIMEOUT 10\nDEFAULT missing\n\
+                 LABEL missing\n  KERNEL /does-not-exist\n",
+                &out_dir,
+            );
+            Scenario {
+                name: "syslinux",
+                rom: rom(roms, "text").into(),
+                args: qemu::nvme(&disk),
+                done: "Loading /does-not-exist... failed",
+                expect: vec![
+                    "SYSLINUX".into(),
+                    "CRABIOS_SYSLINUX_SAY".into(),
+                    "boot:".into(),
+                ],
+                timeout: Duration::from_secs(60),
+                screendump: None,
             }
-            continue;
         }
-        if !in_bios_runtime {
-            continue;
+        // Direct Linux boot (crabefi-boot) of a BLS entry on a GPT/FAT disk.
+        "native" => {
+            let kernel = images::fake_bzimage(root, &out_dir);
+            let fat = out_dir.join("native-esp.fat");
+            let entry =
+                b"title crabios native boot test\nlinux /vmlinuz-test\noptions console=ttyS0\n";
+            images::fat_image(
+                &fat,
+                32 * 1024,
+                &[
+                    ("loader/entries/crabios.conf", entry),
+                    ("vmlinuz-test", &kernel),
+                ],
+                &out_dir,
+            );
+            let disk = out_dir.join("native.img");
+            images::gpt_disk(&disk, 80 * 2048, &fat);
+            Scenario {
+                name: "native",
+                rom: rom(roms, "text").into(),
+                args: qemu::nvme(&disk),
+                done: "[K] DONE",
+                expect: vec![
+                    "Direct Linux boot (BLS)".into(),
+                    "[K] CRABIOS_NATIVE_BOOT_OK".into(),
+                    "[K] RSDP OK".into(),
+                    "[K] E820 OK".into(),
+                ],
+                timeout: Duration::from_secs(60),
+                screendump: None,
+            }
         }
-        // objdump format: "  addr:\tbytes...\tmnemonic [operands]"
-        let mut cols = trimmed.split('\t');
-        let _addr = cols.next();
-        let _bytes = cols.next();
-        let Some(insn) = cols.next() else {
-            continue;
-        };
-        let mut parts = insn.split_whitespace();
-        let Some(mnemonic) = parts.next() else {
-            continue;
-        };
-        if mnemonic == "ud2" {
-            violations.push(format!("{cur_fn}: ud2 trap ({trimmed})"));
-            continue;
-        }
-        if TRANSFER_MNEMONICS.contains(&mnemonic) && PANIC_TARGETS.iter().any(|t| insn.contains(t))
-        {
-            violations.push(format!("{cur_fn}: panic transfer ({trimmed})"));
-        }
-    }
+        other => panic!("unknown scenario {other:?} (expected one of {SCENARIOS:?})"),
+    };
+    qemu::run(&s, &out_dir);
 
-    assert!(
-        audited_fns > 0,
-        "panic audit found 0 crabios BIOS runtime functions in {}",
-        elf.display()
-    );
-    assert!(
-        violations.is_empty(),
-        "BIOS runtime panic audit FAILED ({} violations):\n{}",
-        violations.len(),
-        violations.join("\n")
-    );
-    println!(
-        "==> Panic audit PASSED: {audited_fns} BIOS runtime functions verified panic-free (0 panic calls, 0 ud2 traps)"
-    );
-}
-
-fn build_rom(root: &Path) -> PathBuf {
-    println!(
-        "==> Building crabios-coreboot (release, panic=immediate-abort, x86_64-unknown-none)..."
-    );
-    run(Command::new("cargo")
-        .current_dir(root)
-        .env(
-            "RUSTFLAGS",
-            "-C relocation-model=static -Z unstable-options -C panic=immediate-abort",
-        )
-        .args([
-            "build",
-            "--release",
-            "--target",
-            "x86_64-unknown-none",
-            "-Z",
-            "build-std=core,alloc",
-            "-p",
-            "crabios-coreboot",
-        ]));
-
-    let elf = root.join("target/x86_64-unknown-none/release/crabios");
-    audit_bios_runtime_panic_free(&elf);
-
-    let base_rom_zst = root.join("firmware/coreboot-qemu-q35.rom.zst");
-    assert!(
-        base_rom_zst.exists(),
-        "missing base coreboot ROM at {}",
-        base_rom_zst.display()
-    );
-
-    let out_dir = root.join("target/qemu");
-    fs::create_dir_all(&out_dir).unwrap();
-    let rom = out_dir.join("coreboot-crabios.rom");
-
-    println!("==> Injecting crabios ELF into coreboot Q35 ROM...");
-    run(Command::new("zstd")
-        .args(["-d", "-f"])
-        .arg(&base_rom_zst)
-        .arg("-o")
-        .arg(&rom));
-
-    run(Command::new("cbfstool")
-        .arg(&rom)
-        .args(["add-payload", "-n", "fallback/payload", "-c", "lzma", "-f"])
-        .arg(&elf));
-
-    rom
-}
-
-fn build_test_disk(root: &Path) -> PathBuf {
-    let out_dir = root.join("target/qemu");
-    fs::create_dir_all(&out_dir).unwrap();
-    let mbr_src = root.join("xtask/src/mbr_test.S");
-    let mbr_obj = out_dir.join("mbr_test.o");
-    let mbr_elf = out_dir.join("mbr_test.elf");
-    let mbr_bin = out_dir.join("mbr_test.bin");
-    let disk_img = out_dir.join("test-disk.img");
-
-    println!("==> Assembling 16-bit real-mode MBR test sector...");
-    run(Command::new("as")
-        .args(["--32", "-o"])
-        .arg(&mbr_obj)
-        .arg(&mbr_src));
-    run(Command::new("ld")
-        .args(["-m", "elf_i386", "-Ttext", "0x7C00", "-o"])
-        .arg(&mbr_elf)
-        .arg(&mbr_obj));
-    run(Command::new("objcopy")
-        .args(["-O", "binary", "-j", ".text"])
-        .arg(&mbr_elf)
-        .arg(&mbr_bin));
-
-    let mbr = fs::read(&mbr_bin).unwrap();
-    assert_eq!(
-        mbr.len(),
-        512,
-        "MBR must be exactly 512 bytes, got {}",
-        mbr.len()
-    );
-
-    // Build a 1 MiB raw NVMe disk image: LBA 0 = MBR, LBA 1 = NVMe magic string.
-    let mut disk = vec![0u8; 1024 * 1024];
-    disk[..512].copy_from_slice(&mbr);
-    let payload = b"[MBR] NVMe LBA 1 OK: CRABIOS_NVME_LBA1_MAGIC!\r\n\0";
-    disk[512..512 + payload.len()].copy_from_slice(payload);
-    fs::write(&disk_img, &disk).unwrap();
-
-    // Build a second 1 MiB AHCI SATA disk image: LBA 1 = AHCI magic string.
-    let sata_img = out_dir.join("test-sata.img");
-    let mut sata = vec![0u8; 1024 * 1024];
-    let sata_payload = b"[MBR] AHCI SATA LBA 1 OK: CRABIOS_AHCI_LBA1_MAGIC!\r\n\0";
-    sata[512..512 + sata_payload.len()].copy_from_slice(sata_payload);
-    fs::write(&sata_img, &sata).unwrap();
-
-    disk_img
-}
-
-fn test_qemu(root: &Path) {
-    let rom = build_rom(root);
-    let disk = build_test_disk(root);
-    let sata = root.join("target/qemu/test-sata.img");
-
-    println!("==> Booting crabios in QEMU Q35 with NVMe + AHCI SATA test disks...");
-    let output = Command::new("timeout")
-        .args(["15", "qemu-system-x86_64"])
-        .args([
-            "-M",
-            "q35",
-            "-m",
-            "512M",
-            "-nographic",
-            "-no-reboot",
-            "-bios",
-        ])
-        .arg(&rom)
-        .args([
-            "-drive",
-            &format!("file={},if=none,id=nvme0,format=raw", disk.display()),
-            "-device",
-            "nvme,serial=crabios0,drive=nvme0",
-            "-drive",
-            &format!("file={},if=none,id=sata0,format=raw", sata.display()),
-            "-device",
-            "ide-hd,drive=sata0,bus=ide.0",
-            "-device",
-            "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("failed to launch qemu-system-x86_64");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    println!("--- QEMU stdout ---\n{stdout}");
-    if !stderr.is_empty() {
-        eprintln!("--- QEMU stderr ---\n{stderr}");
-    }
-
-    // isa-debug-exit with value 0 exits QEMU with code (0 << 1) | 1 = 1.
-    let expected_markers = [
-        "[MBR] VGA 0xB8000 OK",
-        "[MBR] INT 12h OK",
-        "[MBR] E820 OK",
-        "CRABIOS_NVME_LBA1_MAGIC!",
-        "CRABIOS_AHCI_LBA1_MAGIC!",
-        "[MBR] ALL TESTS PASSED!",
-    ];
-
-    for marker in expected_markers {
+    if let Some(ppm) = &s.screendump {
+        // Test output must be visible as text on the framebuffer.
+        let lit = qemu::lit_fraction(ppm, 640, 400);
         assert!(
-            stdout.contains(marker),
-            "QEMU output missing expected marker: {:?}",
-            marker
+            lit > 0.01,
+            "framebuffer text console looks empty ({:.2}% lit) in {}",
+            lit * 100.0,
+            ppm.display()
+        );
+        println!(
+            "==> Framebuffer text console: {:.1}% of the text area lit",
+            lit * 100.0
         );
     }
-    println!("==> SUCCESS: All QEMU real-mode BIOS & NVMe tests passed!");
 }
 
 fn main() {
     let root = workspace_root();
-    let cmd = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "test-qemu".to_string());
-    match cmd.as_str() {
-        "build" => {
-            let rom = build_rom(&root);
-            println!("Built coreboot ROM: {}", rom.display());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map_or("test-qemu", String::as_str);
+    match cmd {
+        "audit" => {
+            let elf = build_payload(&root);
+            audit(&root, &elf);
         }
-        "test-qemu" => test_qemu(&root),
-        other => panic!("unknown xtask command: {other} (expected 'build' or 'test-qemu')"),
+        "build" => {
+            let elf = build_payload(&root);
+            audit(&root, &elf);
+            pack_roms(&root, &elf);
+        }
+        "test-qemu" => {
+            let elf = build_payload(&root);
+            audit(&root, &elf);
+            let roms = pack_roms(&root, &elf);
+            let selected: Vec<&str> = if args.len() > 1 {
+                args[1..].iter().map(String::as_str).collect()
+            } else {
+                SCENARIOS.to_vec()
+            };
+            for name in &selected {
+                scenario(&root, &roms, name);
+            }
+            println!(
+                "==> SUCCESS: QEMU scenarios passed: {}",
+                selected.join(", ")
+            );
+        }
+        other => panic!("unknown xtask command: {other} (expected build, audit or test-qemu)"),
     }
 }

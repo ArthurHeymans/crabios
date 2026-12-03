@@ -1,0 +1,167 @@
+//! QEMU scenario runner.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// Serial output that ends a run as failed.
+const FAIL_MARKERS: &[&str] = &[
+    "[T] FAIL",
+    "FATAL CPU exception",
+    "PANIC",
+    "No bootable device",
+    "cannot install the 16-bit shim",
+];
+
+pub struct Scenario {
+    pub name: &'static str,
+    pub rom: PathBuf,
+    /// Extra QEMU arguments (drives, devices, CPU model).
+    pub args: Vec<String>,
+    /// Serial output that ends the run successfully.
+    pub done: &'static str,
+    /// Serial output that must all appear.
+    pub expect: Vec<String>,
+    pub timeout: Duration,
+    /// Save a screenshot here once `done` appears.
+    pub screendump: Option<PathBuf>,
+}
+
+pub fn nvme(path: &Path) -> Vec<String> {
+    vec![
+        "-drive".into(),
+        format!("file={},if=none,id=nvme0,format=raw", path.display()),
+        "-device".into(),
+        "nvme,serial=crabios0,drive=nvme0".into(),
+    ]
+}
+
+pub fn ahci(path: &Path) -> Vec<String> {
+    vec![
+        "-drive".into(),
+        format!("file={},if=none,id=sata0,format=raw", path.display()),
+        "-device".into(),
+        "ide-hd,drive=sata0,bus=ide.0".into(),
+    ]
+}
+
+pub fn usb(path: &Path) -> Vec<String> {
+    vec![
+        "-device".into(),
+        "qemu-xhci,id=xhci".into(),
+        "-drive".into(),
+        format!("file={},if=none,id=usb0,format=raw", path.display()),
+        "-device".into(),
+        "usb-storage,bus=xhci.0,drive=usb0".into(),
+    ]
+}
+
+/// Run `s`, returning its serial log. Panics with the log on failure.
+pub fn run(s: &Scenario, out_dir: &Path) -> String {
+    let log_path = out_dir.join(format!("{}.serial.log", s.name));
+    let _ = fs::remove_file(&log_path);
+    println!("==> QEMU scenario `{}`", s.name);
+
+    let mut child = Command::new("qemu-system-x86_64")
+        .args(["-M", "q35", "-m", "512M", "-display", "none", "-no-reboot"])
+        .args(["-monitor", "stdio", "-serial"])
+        .arg(format!("file:{}", log_path.display()))
+        .arg("-bios")
+        .arg(&s.rom)
+        .args(&s.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("failed to launch qemu-system-x86_64");
+
+    let start = Instant::now();
+    let read_log = || fs::read_to_string(&log_path).unwrap_or_default();
+    let outcome = loop {
+        let log = read_log();
+        if let Some(m) = FAIL_MARKERS.iter().find(|m| log.contains(*m)) {
+            break Err(format!("failure marker {m:?}"));
+        }
+        if log.contains(s.done) {
+            break Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break Err(format!("QEMU exited early ({status})"));
+        }
+        if start.elapsed() > s.timeout {
+            break Err(format!("timeout after {:?}", s.timeout));
+        }
+        sleep(Duration::from_millis(100));
+    };
+
+    if let Some(stdin) = child.stdin.as_mut() {
+        if outcome.is_ok()
+            && let Some(path) = &s.screendump
+        {
+            let _ = writeln!(stdin, "screendump {}", path.display());
+            sleep(Duration::from_secs(1));
+        }
+        let _ = writeln!(stdin, "quit");
+    }
+    let _ = child.wait();
+    let log = read_log();
+
+    let missing: Vec<&String> = s
+        .expect
+        .iter()
+        .filter(|m| !log.contains(m.as_str()))
+        .collect();
+    if outcome.is_err() || !missing.is_empty() {
+        panic!(
+            "QEMU scenario `{}` failed: {}\nmissing markers: {:?}\n--- serial log ({}) ---\n{}",
+            s.name,
+            outcome.err().unwrap_or_else(|| "ok".into()),
+            missing,
+            log_path.display(),
+            log
+        );
+    }
+    println!(
+        "==> `{}` passed in {:.1}s",
+        s.name,
+        start.elapsed().as_secs_f32()
+    );
+    log
+}
+
+/// Fraction of non-black pixels in the top-left `w`x`h` area of a P6 PPM.
+pub fn lit_fraction(ppm: &Path, w: usize, h: usize) -> f64 {
+    let data = fs::read(ppm).unwrap_or_else(|e| panic!("cannot read {}: {e}", ppm.display()));
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    while fields.len() < 4 {
+        while data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if data[pos] == b'#' {
+            while data[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        fields.push(String::from_utf8_lossy(&data[start..pos]).into_owned());
+    }
+    pos += 1;
+    assert_eq!(fields[0], "P6", "not a binary PPM");
+    let width: usize = fields[1].parse().unwrap();
+    let height: usize = fields[2].parse().unwrap();
+    let pixels = &data[pos..];
+    let (w, h) = (w.min(width), h.min(height));
+    let lit = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (y * width + x) * 3))
+        .filter(|&i| pixels[i..i + 3] != [0, 0, 0])
+        .count();
+    lit as f64 / (w * h) as f64
+}
