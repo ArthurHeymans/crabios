@@ -1,9 +1,21 @@
-//! Register snapshot passed between the 16-bit BIOS shim and 64-bit Rust handlers.
+//! Register frame passed between the 16-bit BIOS shim and 64-bit Rust handlers.
+//!
+//! The shim builds this frame on the *caller's* real-mode stack (see
+//! `shim16.S`, `common_int`), directly below the `IP, CS, FLAGS` interrupt
+//! frame, and passes its linear address to [`crate::dispatch::crabios_dispatch`].
+//! Because every invocation gets its own frame, BIOS calls made from inside a
+//! hardware interrupt handler (e.g. a hooked `INT 1Ch`) or while another call
+//! is yielding do not clobber each other's state.
 
-/// Must match the exact layout in `src/shim16.S` (located at physical `0x9E000`).
+/// Must match the push order in `src/shim16.S` (`common_int`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Bregs {
+    /// Caller's A20 state (2 = enabled, 0 = disabled), restored on return.
+    pub a20: u16,
+    /// Set by a handler to make the shim briefly enable interrupts in real
+    /// mode and re-dispatch the same call (used by blocking services).
+    pub resume: u16,
     pub eax: u32,
     pub ebx: u32,
     pub ecx: u32,
@@ -15,125 +27,69 @@ pub struct Bregs {
     pub es: u16,
     pub fs: u16,
     pub gs: u16,
-    pub flags: u16,
-    pub caller_sp: u16,
-    pub caller_ss: u16,
+    /// Interrupt vector that entered the shim.
     pub vector: u16,
+    /// The caller's `IRET` frame. Changes to `flags` are returned to the caller.
+    pub ip: u16,
+    pub cs: u16,
+    pub flags: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<Bregs>() == 0x30);
+const _: () = assert!(core::mem::offset_of!(Bregs, eax) == 0x04);
+const _: () = assert!(core::mem::offset_of!(Bregs, ds) == 0x20);
+const _: () = assert!(core::mem::offset_of!(Bregs, vector) == 0x28);
+const _: () = assert!(core::mem::offset_of!(Bregs, flags) == 0x2E);
 
 const FLAG_CF: u16 = 1 << 0;
 const FLAG_ZF: u16 = 1 << 6;
 
+macro_rules! reg8 {
+    ($get_lo:ident, $get_hi:ident, $set_lo:ident, $set_hi:ident, $field:ident) => {
+        #[inline]
+        pub const fn $get_lo(&self) -> u8 {
+            self.$field as u8
+        }
+        #[inline]
+        pub const fn $get_hi(&self) -> u8 {
+            (self.$field >> 8) as u8
+        }
+        #[inline]
+        pub fn $set_lo(&mut self, v: u8) {
+            self.$field = (self.$field & !0xFF) | v as u32;
+        }
+        #[inline]
+        pub fn $set_hi(&mut self, v: u8) {
+            self.$field = (self.$field & !0xFF00) | ((v as u32) << 8);
+        }
+    };
+}
+
+macro_rules! reg16 {
+    ($get:ident, $set:ident, $field:ident) => {
+        #[inline]
+        pub const fn $get(&self) -> u16 {
+            self.$field as u16
+        }
+        #[inline]
+        pub fn $set(&mut self, v: u16) {
+            self.$field = (self.$field & !0xFFFF) | v as u32;
+        }
+    };
+}
+
 impl Bregs {
-    #[inline]
-    pub const fn al(&self) -> u8 {
-        self.eax as u8
-    }
-
-    #[inline]
-    pub const fn ah(&self) -> u8 {
-        (self.eax >> 8) as u8
-    }
-
-    #[inline]
-    pub const fn ax(&self) -> u16 {
-        self.eax as u16
-    }
-
-    #[inline]
-    pub fn set_al(&mut self, v: u8) {
-        self.eax = (self.eax & !0xFF) | (v as u32);
-    }
-
-    #[inline]
-    pub fn set_ah(&mut self, v: u8) {
-        self.eax = (self.eax & !0xFF00) | ((v as u32) << 8);
-    }
-
-    #[inline]
-    pub fn set_ax(&mut self, v: u16) {
-        self.eax = (self.eax & !0xFFFF) | (v as u32);
-    }
-
-    #[inline]
-    pub const fn bl(&self) -> u8 {
-        self.ebx as u8
-    }
-
-    #[inline]
-    pub const fn bh(&self) -> u8 {
-        (self.ebx >> 8) as u8
-    }
-
-    #[inline]
-    pub const fn bx(&self) -> u16 {
-        self.ebx as u16
-    }
-
-    #[inline]
-    pub fn set_bx(&mut self, v: u16) {
-        self.ebx = (self.ebx & !0xFFFF) | (v as u32);
-    }
-
-    #[inline]
-    pub const fn cl(&self) -> u8 {
-        self.ecx as u8
-    }
-
-    #[inline]
-    pub const fn ch(&self) -> u8 {
-        (self.ecx >> 8) as u8
-    }
-
-    #[inline]
-    pub const fn cx(&self) -> u16 {
-        self.ecx as u16
-    }
-
-    #[inline]
-    pub fn set_cx(&mut self, v: u16) {
-        self.ecx = (self.ecx & !0xFFFF) | (v as u32);
-    }
-
-    #[inline]
-    pub const fn dl(&self) -> u8 {
-        self.edx as u8
-    }
-
-    #[inline]
-    pub const fn dh(&self) -> u8 {
-        (self.edx >> 8) as u8
-    }
-
-    #[inline]
-    pub const fn dx(&self) -> u16 {
-        self.edx as u16
-    }
-
-    #[inline]
-    pub fn set_dl(&mut self, v: u8) {
-        self.edx = (self.edx & !0xFF) | (v as u32);
-    }
-
-    #[inline]
-    pub fn set_dh(&mut self, v: u8) {
-        self.edx = (self.edx & !0xFF00) | ((v as u32) << 8);
-    }
-
-    #[inline]
-    pub fn set_dx(&mut self, v: u16) {
-        self.edx = (self.edx & !0xFFFF) | (v as u32);
-    }
-
-    #[inline]
-    pub const fn si(&self) -> u16 {
-        self.esi as u16
-    }
-
-    #[inline]
-    pub const fn di(&self) -> u16 {
-        self.edi as u16
-    }
+    reg8!(al, ah, set_al, set_ah, eax);
+    reg8!(bl, bh, set_bl, set_bh, ebx);
+    reg8!(cl, ch, set_cl, set_ch, ecx);
+    reg8!(dl, dh, set_dl, set_dh, edx);
+    reg16!(ax, set_ax, eax);
+    reg16!(bx, set_bx, ebx);
+    reg16!(cx, set_cx, ecx);
+    reg16!(dx, set_dx, edx);
+    reg16!(si, set_si, esi);
+    reg16!(di, set_di, edi);
+    reg16!(bp, set_bp, ebp);
 
     #[inline]
     pub fn set_cf(&mut self) {
@@ -146,6 +102,11 @@ impl Bregs {
     }
 
     #[inline]
+    pub const fn cf(&self) -> bool {
+        self.flags & FLAG_CF != 0
+    }
+
+    #[inline]
     pub fn set_zf(&mut self) {
         self.flags |= FLAG_ZF;
     }
@@ -155,9 +116,58 @@ impl Bregs {
         self.flags &= !FLAG_ZF;
     }
 
+    #[inline]
+    pub const fn zf(&self) -> bool {
+        self.flags & FLAG_ZF != 0
+    }
+
+    /// Ask the shim to yield to real-mode interrupts and call the handler
+    /// again with the unchanged register frame.
+    #[inline]
+    pub fn request_resume(&mut self) {
+        self.resume = 1;
+    }
+
     /// Convert a real-mode `seg:off` pair into a flat physical address.
     #[inline]
     pub const fn far_to_phys(seg: u16, off: u16) -> u64 {
         ((seg as u64) << 4) + (off as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_registers_round_trip() {
+        let mut r = Bregs {
+            eax: 0xDEAD_BEEF,
+            ..Default::default()
+        };
+        assert_eq!(r.ax(), 0xBEEF);
+        assert_eq!(r.ah(), 0xBE);
+        assert_eq!(r.al(), 0xEF);
+        r.set_ah(0x12);
+        r.set_al(0x34);
+        assert_eq!(r.eax, 0xDEAD_1234);
+        r.set_ax(0x5678);
+        assert_eq!(r.eax, 0xDEAD_5678);
+    }
+
+    #[test]
+    fn flags() {
+        let mut r = Bregs::default();
+        r.set_cf();
+        r.set_zf();
+        assert!(r.cf() && r.zf());
+        r.clear_cf();
+        assert!(!r.cf() && r.zf());
+    }
+
+    #[test]
+    fn far_pointer() {
+        assert_eq!(Bregs::far_to_phys(0xF000, 0xFFF0), 0xFFFF0);
+        assert_eq!(Bregs::far_to_phys(0xFFFF, 0xFFFF), 0x10FFEF);
     }
 }

@@ -1,7 +1,13 @@
-//! 32-bit coreboot entry point -> 64-bit Long Mode transition.
+//! 32-bit coreboot entry point -> 64-bit long mode transition.
 //!
-//! Identity-maps the first 64 GiB using 2 MiB pages in `PML4` (which lives
-//! below 4 GiB and is reused by `crabios-core`'s 16<->64 trampoline).
+//! Identity-maps physical memory in `PML4` (which lives below 4 GiB and is
+//! reused by `crabios-core`'s 16<->64 trampoline):
+//! - with 1 GiB pages (CPUID `pdpe1gb`): the CPU's whole physical address
+//!   space (`CPUID 0x80000008`), up to 32 TiB;
+//! - otherwise: the first 64 GiB with 2 MiB pages.
+//!
+//! Accesses outside the map raise a page fault, which `crabios-core`'s IDT
+//! reports.
 
 use core::arch::global_asm;
 
@@ -13,20 +19,88 @@ global_asm!(
 .global _start
 _start:
     cli
+    cld
 
-    // Save coreboot table pointer from stack before CPUID clobbers regs
+    // Save coreboot table pointer (ESI/EDI/EBP survive CPUID).
     mov esi, [esp + 4]
 
-    // Build 64 GiB identity-mapped 4-level page tables (2 MiB pages)
+    // Clear PML4 and the PDPT area (64 + 1 pages).
     lea edi, [PML4]
-    lea eax, [PDPT]
+    xor eax, eax
+    mov ecx, 65 * 1024
+    rep stosd
+
+    // EDI = physical address bits, clamped to [32, 45].
+    mov eax, 0x80000000
+    cpuid
+    mov ebp, eax
+    mov edi, 36
+    cmp ebp, 0x80000008
+    jb 1f
+    mov eax, 0x80000008
+    cpuid
+    movzx edi, al
+1:
+    cmp edi, 45
+    jbe 2f
+    mov edi, 45
+2:
+    cmp edi, 32
+    jae 3f
+    mov edi, 32
+3:
+    // 1 GiB pages supported?
+    cmp ebp, 0x80000001
+    jb .Lmap_2m
+    mov eax, 0x80000001
+    cpuid
+    bt edx, 26
+    jnc .Lmap_2m
+
+    // EBX = number of 1 GiB entries = 1 << (bits - 30)
+    mov ecx, edi
+    sub ecx, 30
+    mov ebx, 1
+    shl ebx, cl
+    lea edi, [PDPTS]
+    xor ecx, ecx
+.Lfill_1g:
+    mov eax, ecx
+    shl eax, 30
+    or eax, 0x83                // present | writable | page size
+    mov edx, ecx
+    shr edx, 2
+    mov [edi + ecx * 8], eax
+    mov [edi + ecx * 8 + 4], edx
+    inc ecx
+    cmp ecx, ebx
+    jb .Lfill_1g
+
+    // One PML4 entry per 512 GiB.
+    add ebx, 511
+    shr ebx, 9
+    lea eax, [PDPTS]
+    or eax, 0x03
+    lea edi, [PML4]
+    xor ecx, ecx
+.Lfill_pml4:
+    mov [edi + ecx * 8], eax
+    add eax, 0x1000
+    inc ecx
+    cmp ecx, ebx
+    jb .Lfill_pml4
+    jmp .Lpaging
+
+.Lmap_2m:
+    // PML4[0] -> PDPTS[0]; 64 PDPT entries -> PD pages; 2 MiB pages.
+    lea edi, [PML4]
+    lea eax, [PDPTS]
     or eax, 0x03
     mov [edi], eax
-    mov dword ptr [edi + 4], 0
 
     lea eax, [PD]
     or eax, 0x03
-    lea edi, [PDPT]
+    lea edi, [PDPTS]
     mov ecx, 64
 .Lfill_pdpt:
     mov [edi], eax
@@ -49,6 +123,7 @@ _start:
     dec ecx
     jnz .Lfill_pd
 
+.Lpaging:
     // Enable PAE
     mov eax, cr4
     or eax, 0x20
@@ -122,8 +197,8 @@ long_mode_start:
 .global PML4
 PML4:
     .skip 4096
-PDPT:
-    .skip 4096
+PDPTS:
+    .skip 64 * 4096
 PD:
     .skip 64 * 4096
 "#

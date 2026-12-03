@@ -6,4 +6,5 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ld.display());
     println!("cargo:rustc-link-arg-bin=crabios=-T{}", ld.display());
     println!("cargo:rustc-link-arg-bin=crabios=-no-pie");
+    println!("cargo:rustc-link-arg-bin=crabios=--orphan-handling=error");
 }

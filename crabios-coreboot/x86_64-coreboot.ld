@@ -26,8 +26,15 @@ SECTIONS {
         *(.rodata .rodata.*)
     } :rodata
 
+    /* Everything the image needs at runtime must stay below
+     * __firmware_end, which crabios reserves in E820. The linker runs with
+     * --orphan-handling=error, so a section missing here fails the build
+     * instead of silently landing in memory the OS may reuse. */
     .data : ALIGN(4096) {
         *(.data .data.*)
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.*)
+        *(.got.plt)
     } :data
 
     .page_tables : ALIGN(4096) {
@@ -49,5 +56,10 @@ SECTIONS {
 
     __firmware_end = ALIGN(4096);
 
-    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.debug*) }
+    /* Non-allocated metadata, named explicitly for --orphan-handling=error. */
+    .symtab 0 : { *(.symtab) }
+    .strtab 0 : { *(.strtab) }
+    .shstrtab 0 : { *(.shstrtab) }
+
+    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.debug*) *(.dynamic) *(.dynsym) *(.dynstr) *(.gnu.hash) *(.hash) *(.rela.*) }
 }

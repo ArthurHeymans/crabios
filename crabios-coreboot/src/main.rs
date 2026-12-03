@@ -10,9 +10,9 @@ mod tables;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
-use crabefi_drivers::arch::x86_64::rdtsc;
+use crabefi_drivers::arch::x86_64::io;
 use crabefi_drivers::drivers::serial;
-use crabios_core::{PlatformConfig, Timer};
+use crabios_core::{Console, PlatformConfig, ResetHandler, SerialConfig};
 
 unsafe extern "C" {
     static PML4: u8;
@@ -29,8 +29,12 @@ impl log::Log for SerialLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            let mut out = SerialWriter;
-            let _ = writeln!(out, "[crabios {:5}] {}", record.level(), record.args());
+            let _ = writeln!(
+                SerialWriter,
+                "[crabios {:5}] {}",
+                record.level(),
+                record.args()
+            );
         }
     }
 
@@ -53,44 +57,42 @@ impl Write for SerialWriter {
 
 static LOGGER: SerialLogger = SerialLogger;
 
-struct TscTimer {
-    freq_hz: u64,
+/// Reset via the chipset reset control register (0xCF9), falling back to the
+/// keyboard controller pulse.
+struct ChipsetReset;
+
+impl ResetHandler for ChipsetReset {
+    fn reset(&self) -> ! {
+        // SAFETY: standard x86 reset ports; we are about to reset anyway.
+        unsafe {
+            io::outb(0xCF9, 0x02);
+            io::outb(0xCF9, 0x06);
+            io::outb(0x64, 0xFE);
+        }
+        crabios_core::cpu::halt_forever()
+    }
 }
 
-impl Timer for TscTimer {
-    fn current_ticks(&self) -> u64 {
-        rdtsc()
-    }
+static RESET: ChipsetReset = ChipsetReset;
 
-    fn ticks_per_second(&self) -> u64 {
-        self.freq_hz
-    }
-}
+/// COM1, used when coreboot does not describe its console UART.
+const DEFAULT_SERIAL: SerialConfig = SerialConfig {
+    mmio: false,
+    baseaddr: 0x3F8,
+    baud: 115_200,
+    regwidth: 1,
+    input_hertz: 0,
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
-    serial::init_from_config(&serial::SerialConfig {
-        mmio: false,
-        baseaddr: serial::COM1 as u64,
-        baud: 115_200,
-        regwidth: 1,
-        input_hertz: 0,
-    });
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
 
-    // Calibrate TSC using ACPI PM timer (or fallback 2 GHz on QEMU).
-    crabefi_drivers::time::init(None);
-    let timer = TscTimer {
-        freq_hz: crabefi_drivers::time::counter_frequency().max(1_000_000),
-    };
-
+    // `init_platform` initializes the console and timer, then logs (and
+    // halts) if the memory map turns out to be unusable.
     let cb = tables::parse_tables(coreboot_table_hint);
-    assert!(
-        !cb.memory_map.is_empty(),
-        "failed to parse coreboot memory map (hint={:#x})",
-        coreboot_table_hint
-    );
+    let ecam = cb.acpi_rsdp.map(tables::mcfg_regions).unwrap_or_default();
 
     let fw_start = (&raw const __firmware_start) as u64;
     let fw_end = (&raw const __firmware_end) as u64;
@@ -99,37 +101,30 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
     let mut no_platform_blocks: [&mut dyn crabios_core::BlockDevice; 0] = [];
     let config = PlatformConfig {
         memory_map: cb.memory_map.as_slice(),
-        timer: &timer,
+        timer: None,
+        console: Console::Uart(cb.serial.unwrap_or(DEFAULT_SERIAL)),
         firmware_region: (fw_start, fw_end),
         pml4_phys,
         framebuffer: cb.framebuffer,
-        debug_output: None,
-        pci_ecam_regions: &[],
+        pci_ecam_regions: &ecam,
         block_devices: &mut no_platform_blocks,
-        reset: None,
+        acpi_rsdp: cb.acpi_rsdp,
+        smbios_entry: cb.smbios_entry,
+        legacy_region: None,
+        reset: Some(&RESET),
         native_boot: Some(crabios_core::NativeBootConfig {
             try_before_mbr: true,
-            acpi_rsdp: None,
         }),
     };
 
     crabios_core::init_platform(config)
 }
 
-/// Stable panic sink audited by `xtask` (same pattern as `crabefi-runtime-image`).
-#[unsafe(no_mangle)]
-#[inline(never)]
-fn crabios_panic_is_possible() {
-    core::hint::black_box(());
-}
-
+/// Only reachable in builds without `-C panic=immediate-abort` (e.g. a plain
+/// `cargo build`); the release image built by `xtask` aborts with `ud2`,
+/// which the IDT installed by `crabios_core::cpu` reports.
 #[panic_handler]
-#[inline(never)]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    crabios_panic_is_possible();
-    let mut out = SerialWriter;
-    let _ = writeln!(out, "\n[crabios PANIC] {}", info);
-    loop {
-        crabefi_drivers::arch::halt();
-    }
+    let _ = writeln!(SerialWriter, "\n[crabios PANIC] {}", info);
+    crabios_core::cpu::halt_forever()
 }

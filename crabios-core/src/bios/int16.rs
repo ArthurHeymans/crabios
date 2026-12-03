@@ -1,85 +1,57 @@
-//! `INT 16h` Keyboard Services backed by COM1 serial and `crabefi-drivers`
-//! PS/2 + USB HID keyboard drivers.
+//! `INT 16h` Keyboard Services backed by the BDA keyboard buffer, which is
+//! fed from the `crabefi-drivers` PS/2 + USB HID keyboards and the serial
+//! console (see [`super::kbd`]).
 
-use crabefi_drivers::arch::x86_64::io;
-
+use crate::bios::kbd::{self, PhysSeg40};
 use crate::bregs::Bregs;
 
-/// Direct, panic-free COM1 receive check (LSR bit 0).
-fn com1_has_input() -> bool {
-    // SAFETY: Standard x86 COM1 LSR port 0x3FD.
-    unsafe { (io::inb(0x3FD) & 0x01) != 0 }
-}
-
-/// Direct, panic-free COM1 byte read.
-fn com1_try_read() -> Option<u8> {
-    if com1_has_input() {
-        // SAFETY: Standard x86 COM1 RBR port 0x3F8.
-        Some(unsafe { io::inb(0x3F8) })
-    } else {
-        None
-    }
-}
-
-/// Non-inlined bridge into `crabefi-drivers` keyboard/USB pollers.
-#[inline(never)]
-#[unsafe(no_mangle)]
-fn crabios_driver_poll_key() -> Option<u16> {
-    crabefi_drivers::exec::poll_background();
-    if let Some((scancode, unicode_char)) =
-        crabefi_drivers::drivers::keyboard_common::try_read_key()
-    {
-        let ascii = if unicode_char <= 0x7F {
-            unicode_char as u8
-        } else {
-            0
-        };
-        return Some((scancode << 8) | (ascii as u16));
-    }
-    None
-}
-
-#[inline(never)]
-#[unsafe(no_mangle)]
-fn crabios_driver_has_key() -> bool {
-    crabefi_drivers::exec::poll_background();
-    crabefi_drivers::drivers::keyboard_common::is_pending()
-}
-
-fn poll_key() -> Option<u16> {
-    if let Some(ax) = crabios_driver_poll_key() {
-        return Some(ax);
-    }
-    com1_try_read().map(|b| b as u16)
-}
+const BDA_SHIFT_FLAGS: u64 = 0x417;
 
 pub fn handle(regs: &mut Bregs) {
+    let mut seg = PhysSeg40;
     match regs.ah() {
-        // AH=00h / 10h: Blocking read keystroke
-        0x00 | 0x10 => loop {
-            if let Some(ax) = poll_key() {
-                regs.set_ax(ax);
-                regs.clear_cf();
-                return;
+        // AH=00h / 10h: Read keystroke. If none is pending, yield to
+        // real-mode interrupts (timer ticks keep counting) and retry.
+        0x00 | 0x10 => {
+            kbd::poll_devices();
+            match kbd::pop(&mut seg) {
+                Some(key) => regs.set_ax(key),
+                None => regs.request_resume(),
             }
-            core::hint::spin_loop();
-        },
-        // AH=01h / 11h: Check for keystroke (non-blocking)
+        }
+        // AH=01h / 11h: Check for keystroke; ZF=0 and AX=key if one is pending.
         0x01 | 0x11 => {
-            if crabios_driver_has_key() || com1_has_input() {
-                regs.clear_zf();
-            } else {
-                regs.set_zf();
+            kbd::poll_devices();
+            match kbd::peek(&seg) {
+                Some(key) => {
+                    regs.set_ax(key);
+                    regs.clear_zf();
+                }
+                None => regs.set_zf(),
             }
-            regs.clear_cf();
         }
-        // AH=02h / 12h: Get shift flags
+        // AH=02h / 12h: Shift flags.
         0x02 | 0x12 => {
-            regs.set_ax(0);
-            regs.clear_cf();
+            let (flags, ext) = kbd::shift_flags();
+            // SAFETY: BDA shift flag bytes at 0x417/0x418.
+            unsafe {
+                core::ptr::write_volatile(BDA_SHIFT_FLAGS as *mut u8, flags);
+                core::ptr::write_volatile((BDA_SHIFT_FLAGS + 1) as *mut u8, ext);
+            }
+            regs.set_al(flags);
+            if regs.ah() == 0x12 {
+                regs.set_ah(ext);
+            }
         }
-        _ => {
-            regs.clear_cf();
+        // AH=05h: Store keystroke CX in the buffer; AL=1 if it is full.
+        0x05 => {
+            let stored = kbd::push(&mut seg, regs.cx());
+            regs.set_al(if stored { 0 } else { 1 });
         }
+        // AH=09h: Keyboard functionality (AH=10h..12h supported).
+        0x09 => regs.set_al(0x20),
+        // AH=03h (typematic rate) has no effect on these keyboards.
+        0x03 => {}
+        other => log::debug!("INT 16h unhandled AH={:#04x}", other),
     }
 }

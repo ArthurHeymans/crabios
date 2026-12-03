@@ -1,62 +1,136 @@
 /*
  * crabios 16-bit real-mode BIOS shim (installed at 0xF000:0x0000 = 0xF0000).
  *
- * - Hot BDA-only interrupts (INT 08h, 11h, 12h) execute directly in 16-bit
- *   real mode with zero mode-switch overhead.
- * - All other BIOS interrupts (INT 10h, 13h, 15h, 16h, 19h, 1Ah) save CPU
- *   registers into Bregs at 0x9E00:0x0000 (phys 0x9E000), trampoline to
- *   64-bit long mode, invoke Rust's `crabios_dispatch(vector, &mut Bregs)`,
- *   and return to 16-bit real mode.
- * - `boot_16_entry` transitions from 64-bit Rust to 16-bit real mode and
- *   jumps to 0x0000:0x7C00 with DL = boot_drive.
+ * - INT 08h (timer), INT 11h and INT 12h run directly in real mode.
+ * - Hardware IRQ vectors without a BIOS service acknowledge the 8259 PIC.
+ * - All other BIOS services (INT 09h, 10h, 13h, 15h, 16h, 19h, 1Ah) push a
+ *   `Bregs` frame onto the *caller's* stack, switch to 64-bit long mode,
+ *   call Rust `crabios_dispatch(&mut Bregs)` and return to real mode. The
+ *   frame lives on the caller's stack, so nested calls (e.g. from a hooked
+ *   INT 1Ch while a blocking call yields) each get their own frame. The single
+ *   64-bit dispatch stack is never re-entered because interrupts stay disabled
+ *   for the whole time the CPU is outside real mode.
+ * - A handler may set `Bregs.resume`; the shim then returns to real mode,
+ *   briefly enables interrupts (so the timer and other IRQs are serviced),
+ *   and re-dispatches the call with the same frame. Blocking services such as
+ *   INT 16h AH=00h use this instead of spinning with interrupts disabled.
+ * - The caller's fast-A20 state is saved on entry and restored on exit.
+ * - `boot_16_entry` transitions from 64-bit Rust to real mode and jumps to
+ *   0x0000:0x7C00 with DL = boot drive.
  */
 
 .equ FSEG_BASE,   0xF0000
-.equ BREGS_SEG,   0x9E00
-.equ BREGS_PHYS,  0x9E000
+.equ PIC1_CMD,    0x20
+.equ PIC2_CMD,    0xA0
+.equ PIC_EOI,     0x20
+.equ PIC_READ_ISR, 0x0B
+
+/* Bregs offsets (must match `crabios-core/src/bregs.rs`) */
+.equ BR_A20,      0x00
+.equ BR_RESUME,   0x02
 
 .section .shim16.header, "ax"
 .code16
 
-/* Header at 0xF000:0x0000 (patched by crabios-core at init time) */
+/* Header at 0xF000:0x0000 (patched by crabios-core at install time) */
 shim_header:
 hdr_cr3:          .quad 0               /* +0x00: 64-bit PML4 physical addr (<4G) */
-hdr_dispatch_fn:  .quad 0               /* +0x08: extern "C" fn(u32, &mut Bregs) */
+hdr_dispatch_fn:  .quad 0               /* +0x08: extern "C" fn(&mut Bregs) */
 hdr_stack_top:    .quad 0               /* +0x10: 64-bit stack top */
-hdr_int08:        .word entry_int08     /* +0x18 */
-hdr_int10:        .word entry_int10     /* +0x1A */
-hdr_int11:        .word entry_int11     /* +0x1C */
-hdr_int12:        .word entry_int12     /* +0x1E */
-hdr_int13:        .word entry_int13     /* +0x20 */
-hdr_int15:        .word entry_int15     /* +0x22 */
-hdr_int16:        .word entry_int16     /* +0x24 */
-hdr_int19:        .word entry_int19     /* +0x26 */
-hdr_int1a:        .word entry_int1a     /* +0x28 */
-hdr_iret:         .word entry_iret      /* +0x2A */
-hdr_boot16:       .word boot_16_entry   /* +0x2C */
-hdr_reserved:     .word 0               /* +0x2E */
+                  .word 0, 0, 0         /* +0x18: padding */
+hdr_idtr:         .word 0               /* +0x1E: 64-bit IDT limit */
+                  .quad 0               /* +0x20: 64-bit IDT base */
+hdr_int08:        .word entry_int08     /* +0x28 */
+hdr_int09:        .word entry_int09     /* +0x2A */
+hdr_int10:        .word entry_int10     /* +0x2C */
+hdr_int11:        .word entry_int11     /* +0x2E */
+hdr_int12:        .word entry_int12     /* +0x30 */
+hdr_int13:        .word entry_int13     /* +0x32 */
+hdr_int15:        .word entry_int15     /* +0x34 */
+hdr_int16:        .word entry_int16     /* +0x36 */
+hdr_int19:        .word entry_int19     /* +0x38 */
+hdr_int1a:        .word entry_int1a     /* +0x3A */
+hdr_iret:         .word entry_iret      /* +0x3C */
+hdr_irq_master:   .word entry_irq_master /* +0x3E: IRQ 2..6 */
+hdr_irq7:         .word entry_irq7      /* +0x40 */
+hdr_irq_slave:    .word entry_irq_slave /* +0x42: IRQ 8..14 */
+hdr_irq15:        .word entry_irq15     /* +0x44 */
+hdr_boot16:       .word boot_16_entry   /* +0x46 */
 
 .text
 .code16
 
 /* =========================================================================
- * Fast 16-bit-only handlers (no mode switch)
+ * Real-mode-only handlers (no mode switch)
  * ========================================================================= */
 
-/* Dummy handler for unhandled IRQs/INTs */
+/* Default handler for software interrupts without a BIOS service */
 entry_iret:
     iret
 
-/* INT 08h: PIT IRQ0 — increment BDA tick counter at 0x0040:0x006C + PIC EOI */
+/* INT 08h (IRQ0): BDA tick counter with midnight rollover, INT 1Ch chain, EOI */
 entry_int08:
     pushw %ax
     pushw %ds
     movw $0x0040, %ax
     movw %ax, %ds
     addl $1, 0x006C
-    movb $0x20, %al
-    outb %al, $0x20
+    cmpl $0x001800B0, 0x006C            /* ticks per day */
+    jb 1f
+    movl $0, 0x006C
+    incb 0x0070                         /* midnight-passed flag */
+1:
+    int $0x1C                           /* user timer hook */
+    movb $PIC_EOI, %al
+    outb %al, $PIC1_CMD
     popw %ds
+    popw %ax
+    iret
+
+/* IRQ 2..6 without a BIOS service: acknowledge the master PIC */
+entry_irq_master:
+    pushw %ax
+    movb $PIC_EOI, %al
+    outb %al, $PIC1_CMD
+    popw %ax
+    iret
+
+/* IRQ 7: only acknowledge real (non-spurious) interrupts */
+entry_irq7:
+    pushw %ax
+    movb $PIC_READ_ISR, %al
+    outb %al, $PIC1_CMD
+    inb $PIC1_CMD, %al
+    testb $0x80, %al
+    jz 1f
+    movb $PIC_EOI, %al
+    outb %al, $PIC1_CMD
+1:
+    popw %ax
+    iret
+
+/* IRQ 8..14 without a BIOS service: acknowledge both PICs */
+entry_irq_slave:
+    pushw %ax
+    movb $PIC_EOI, %al
+    outb %al, $PIC2_CMD
+    outb %al, $PIC1_CMD
+    popw %ax
+    iret
+
+/* IRQ 15: a spurious slave IRQ still needs an EOI for the master cascade */
+entry_irq15:
+    pushw %ax
+    movb $PIC_READ_ISR, %al
+    outb %al, $PIC2_CMD
+    inb $PIC2_CMD, %al
+    testb $0x80, %al
+    jz 1f
+    movb $PIC_EOI, %al
+    outb %al, $PIC2_CMD
+1:
+    movb $PIC_EOI, %al
+    outb %al, $PIC1_CMD
     popw %ax
     iret
 
@@ -79,17 +153,16 @@ entry_int12:
     iret
 
 /* =========================================================================
- * Trampolined interrupt entry stubs
+ * Trampolined entry stubs
  * ========================================================================= */
 
 .macro INT_STUB name, vec
 \name:
-    cli
-    pushw %ax
-    movw $\vec, %ax
+    pushw $\vec
     jmp common_int
 .endm
 
+INT_STUB entry_int09, 0x09
 INT_STUB entry_int10, 0x10
 INT_STUB entry_int13, 0x13
 INT_STUB entry_int15, 0x15
@@ -98,51 +171,74 @@ INT_STUB entry_int19, 0x19
 INT_STUB entry_int1a, 0x1A
 
 /* =========================================================================
- * Common 16-bit -> 64-bit -> 16-bit interrupt trampoline
+ * Common 16-bit -> 64-bit -> 16-bit trampoline
+ *
+ * Stack on entry: vector, IP, CS, FLAGS. After the pushes below SS:SP points
+ * at a complete `Bregs`.
  * ========================================================================= */
 common_int:
+    cli
+    pushw %gs
+    pushw %fs
+    pushw %es
     pushw %ds
-    pushw $BREGS_SEG
-    popw %ds
+    pushl %ebp
+    pushl %edi
+    pushl %esi
+    pushl %edx
+    pushl %ecx
+    pushl %ebx
+    pushl %eax
+    pushw $0                            /* Bregs.resume */
 
-    /* Save vector number */
-    movw %ax, 0x2A
+    /* Bregs.a20 = 2 if A20 is effectively enabled (by the keyboard
+     * controller or port 0x92), 0 if address bit 20 wraps. Port 0x92 alone
+     * cannot tell: it only reflects the fast-A20 gate. Probe by inverting
+     * the IVT byte at 0000:0000 and reading its alias at FFFF:0010
+     * (interrupts are disabled; DS/ES were saved above). */
+    xorw %ax, %ax
+    movw %ax, %ds
+    decw %ax
+    movw %ax, %es
+    movb 0x0000, %al
+    cmpb %es:0x0010, %al
+    jne 1f                              /* bytes differ -> A20 is enabled */
+    movb %al, %ah
+    notb %al
+    movb %al, 0x0000
+    cmpb %es:0x0010, %al
+    movb %ah, 0x0000
+1:
+    movw $2, %ax                        /* mov leaves the flags intact */
+    jne 2f
+    xorw %ax, %ax
+2:
+    pushw %ax                           /* Bregs.a20 */
 
-    /* Pop saved DS and original AX into Bregs */
-    popw %ax
-    movw %ax, 0x1C              /* bregs.ds */
-    popw %ax
-    movl %eax, 0x00             /* bregs.eax (upper 16 bits preserved) */
-
-    movl %ebx, 0x04
-    movl %ecx, 0x08
-    movl %edx, 0x0C
-    movl %esi, 0x10
-    movl %edi, 0x14
-    movl %ebp, 0x18
-    movw %es, 0x1E
-    movw %fs, 0x20
-    movw %gs, 0x22
-    movw %sp, 0x26              /* caller_sp (points to IP, CS, FLAGS) */
-    movw %ss, 0x28              /* caller_ss */
-
-    /* Copy caller FLAGS from ss:[sp+4] */
-    movw %sp, %bp
-    movw 4(%bp), %ax
-    movw %ax, 0x24              /* bregs.flags */
-
+redispatch:
     cld
 
-    /* Ensure A20 is enabled via Fast A20 (port 0x92) */
+    /* ESI = linear address of Bregs, EBP = caller SS:SP (both survive the
+     * mode switches; EBP is callee-saved in the 64-bit ABI). */
+    movw %ss, %ax
+    movzwl %ax, %esi
+    shll $4, %esi
+    movzwl %sp, %eax
+    addl %eax, %esi
+    movw %ss, %bp
+    shll $16, %ebp
+    movw %sp, %bp
+
+    /* Enable A20 via port 0x92 (never set bit 0, which resets the CPU) */
     inb $0x92, %al
     orb $0x02, %al
     andb $0xFE, %al
     outb %al, $0x92
 
-    /* Load GDT (32-bit base) and enter 32-bit Protected Mode */
+    /* Load GDT (32-bit base) and enter 32-bit protected mode */
     lgdtl %cs:shim_gdt_ptr32
     movl %cr0, %eax
-    orl $0x00000001, %eax       /* CR0.PE */
+    orl $0x00000001, %eax
     movl %eax, %cr0
     ljmpl $0x08, $(FSEG_BASE + pm32_entry)
 
@@ -164,13 +260,13 @@ pm32_entry:
     movl (FSEG_BASE + hdr_cr3), %eax
     movl %eax, %cr3
 
-    /* Enable Long Mode (EFER.LME) */
+    /* Enable long mode (EFER.LME) */
     movl $0xC0000080, %ecx
     rdmsr
     orl $0x00000100, %eax
     wrmsr
 
-    /* Enable Paging (CR0.PG) */
+    /* Enable paging (CR0.PG) */
     movl %cr0, %eax
     orl $0x80000000, %eax
     movl %eax, %cr0
@@ -186,17 +282,20 @@ lm64_entry:
     movw %ax, %gs
     movw %ax, %ss
 
-    /* Switch to 64-bit Rust BIOS stack */
+    /* 64-bit IDT so CPU exceptions are reported instead of triple-faulting */
+    lidt (FSEG_BASE + hdr_idtr)
+
+    /* Switch to the 64-bit dispatch stack */
     movq (FSEG_BASE + hdr_stack_top), %rsp
     andq $-16, %rsp
 
-    /* Call extern "C" fn(vector: u32, bregs: &mut Bregs) */
-    movzwl (BREGS_PHYS + 0x2A), %edi
-    movl $BREGS_PHYS, %esi
+    movl %esi, %ebx                     /* RBX = &Bregs (callee-saved) */
+    movl %ebp, %ebp                     /* zero-extend caller SS:SP */
+    movl %ebx, %edi                     /* arg0 = &mut Bregs */
     movq (FSEG_BASE + hdr_dispatch_fn), %rax
     callq *%rax
 
-    /* Return from 64-bit -> 32-bit compatibility mode */
+    /* Return from 64-bit to 32-bit compatibility mode */
     cli
     pushq $0x08
     pushq $(FSEG_BASE + compat32_exit)
@@ -209,7 +308,7 @@ compat32_exit:
     andl $0x7FFFFFFF, %eax
     movl %eax, %cr0
 
-    /* Disable Long Mode (EFER.LME = 0) */
+    /* Disable long mode (EFER.LME = 0) */
     movl $0xC0000080, %ecx
     rdmsr
     andl $0xFFFFFEFF, %eax
@@ -237,42 +336,58 @@ pm16_exit:
 rm16_exit:
     lidtl %cs:rmode_idt_ptr
 
-    movw $BREGS_SEG, %ax
-    movw %ax, %ds
-
-    /* Restore caller SS:SP and update stacked FLAGS */
-    movw 0x28, %ss
-    movw 0x26, %sp
+    /* Back onto the caller's stack: SS:SP -> Bregs */
+    movl %ebp, %eax
+    shrl $16, %eax
+    movw %ax, %ss
+    movw %bp, %sp
     movw %sp, %bp
-    movw 0x24, %ax
-    movw %ax, 4(%bp)
 
-    /* Restore general registers and segments */
-    movw 0x1E, %es
-    movw 0x20, %fs
-    movw 0x22, %gs
-    movl 0x18, %ebp
-    movl 0x14, %edi
-    movl 0x10, %esi
-    movl 0x0C, %edx
-    movl 0x08, %ecx
-    movl 0x04, %ebx
-    movl 0x00, %eax
-    movw 0x1C, %ds
+    cmpw $0, BR_RESUME(%bp)
+    jne yield
+
+    /* Restore the caller's A20 state: the entry path enabled fast A20, so
+     * only a caller that had A20 disabled needs it cleared again. */
+    cmpw $0, BR_A20(%bp)
+    jne 1f
+    inb $0x92, %al
+    andb $0xFC, %al
+    outb %al, $0x92
+1:
+
+    addw $4, %sp                        /* a20, resume */
+    popl %eax
+    popl %ebx
+    popl %ecx
+    popl %edx
+    popl %esi
+    popl %edi
+    popl %ebp
+    popw %ds
+    popw %es
+    popw %fs
+    popw %gs
+    addw $2, %sp                        /* vector */
     iret
 
+yield:
+    /* Service pending real-mode interrupts, then call the handler again. */
+    movw $0, BR_RESUME(%bp)
+    sti
+    nop
+    nop
+    cli
+    jmp redispatch
+
 /* =========================================================================
- * 64-bit Rust -> 16-bit Real Mode boot handoff (0x0000:0x7C00)
+ * 64-bit Rust -> 16-bit real mode boot handoff (0x0000:0x7C00)
  * Called as: extern "C" fn(boot_drive: u8) -> !
  * ========================================================================= */
 .code64
 boot_16_entry:
     cli
-    /* Save boot_drive (dil) in Bregs.edx */
-    movzbl %dil, %eax
-    movl %eax, (BREGS_PHYS + 0x0C)
+    movzbl %dil, %edi                   /* boot drive survives the mode switches */
 
-    /* Load shim GDT (64-bit descriptor) */
     lgdt (FSEG_BASE + shim_gdt_ptr64)
 
     /* Drop to 32-bit compatibility mode */
@@ -310,12 +425,8 @@ boot_pm16:
 boot_rm16:
     lidtl %cs:rmode_idt_ptr
 
-    /* Read boot_drive into DL */
-    movw $BREGS_SEG, %ax
-    movw %ax, %ds
-    movb 0x0C, %dl
-
-    /* Standard MBR boot environment: segments = 0, SP = 0x7C00 */
+    /* Standard MBR boot environment: segments = 0, SP = 0x7C00, DL = drive */
+    movw %di, %dx
     xorw %ax, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -328,13 +439,15 @@ boot_rm16:
     xorw %si, %si
     xorw %di, %di
     xorw %bp, %bp
-    movb $0x00, %dh
 
     sti
     ljmpw $0x0000, $0x7C00
 
 /* =========================================================================
- * GDT and Real-Mode IDT descriptors
+ * GDT and real-mode IDT descriptors
+ *
+ * The 64-bit Rust code uses the same layout (`crabios_core::cpu`), so the
+ * IDT gates' code selector (0x18) is valid in both GDT copies.
  * ========================================================================= */
 .align 8
 shim_gdt:

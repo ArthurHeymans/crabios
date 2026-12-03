@@ -1,4 +1,10 @@
-//! E820 physical memory map table served by `INT 15h AX=E820h`.
+//! E820 physical memory map served by `INT 15h AX=E820h`.
+//!
+//! The map is built once at init from the platform memory map plus the ranges
+//! `crabios` itself occupies. [`build`] produces a sorted, non-overlapping
+//! map: where regions overlap, the most restrictive type wins
+//! (reserved > ACPI NVS > ACPI reclaimable > RAM), and adjacent ranges of the
+//! same type are merged.
 
 use crabefi_memmap::{MemoryRegion, RegionType};
 use heapless::Vec;
@@ -11,9 +17,16 @@ pub const E820_RESERVED: u32 = 2;
 pub const E820_ACPI: u32 = 3;
 pub const E820_NVS: u32 = 4;
 
+/// Maximum number of platform regions accepted.
+pub const MAX_PLATFORM_REGIONS: usize = 64;
+/// Maximum number of `crabios` reservations.
+pub const MAX_RESERVATIONS: usize = 8;
+/// Maximum number of entries in the resulting map.
+pub const MAX_ENTRIES: usize = 2 * (MAX_PLATFORM_REGIONS + MAX_RESERVATIONS);
+
 /// 20-byte E820 address range descriptor returned by `INT 15h AX=E820h`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct E820Entry {
     pub base: U64,
     pub length: U64,
@@ -21,16 +34,39 @@ pub struct E820Entry {
 }
 
 impl E820Entry {
-    const fn new(base: u64, length: u64, kind: u32) -> Self {
+    pub const fn new(base: u64, length: u64, kind: u32) -> Self {
         Self {
             base: U64::new(base),
             length: U64::new(length),
             kind: U32::new(kind),
         }
     }
+
+    pub fn end(&self) -> u64 {
+        self.base.get().saturating_add(self.length.get())
+    }
 }
 
-static E820_MAP: Mutex<Vec<E820Entry, 64>> = Mutex::new(Vec::new());
+pub type E820Map = Vec<E820Entry, MAX_ENTRIES>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E820Error {
+    /// More platform regions than [`MAX_PLATFORM_REGIONS`].
+    TooManyRegions,
+    /// More reservations than [`MAX_RESERVATIONS`].
+    TooManyReservations,
+}
+
+struct State {
+    map: E820Map,
+    /// Ranges owned by `crabios` (firmware image, heap/DMA pool).
+    protected: Vec<(u64, u64), MAX_RESERVATIONS>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    map: Vec::new(),
+    protected: Vec::new(),
+});
 
 fn region_kind(ty: RegionType) -> u32 {
     match ty {
@@ -41,110 +77,230 @@ fn region_kind(ty: RegionType) -> u32 {
     }
 }
 
-/// Panic-free in-place insertion sort for E820 entries (max 64 entries).
-fn sort_entries(entries: &mut [E820Entry]) {
-    let mut i = 1;
-    while i < entries.len() {
-        let mut j = i;
-        while j > 0 {
-            let (Some(prev), Some(curr)) = (entries.get(j - 1).copied(), entries.get(j).copied())
-            else {
-                break;
-            };
-            if prev.base.get() <= curr.base.get() {
-                break;
-            }
-            entries.swap(j - 1, j);
-            j -= 1;
-        }
-        i += 1;
+/// Overlap priority: a higher rank wins.
+fn rank(kind: u32) -> u8 {
+    match kind {
+        E820_RAM => 1,
+        E820_ACPI => 2,
+        E820_NVS => 3,
+        _ => 4,
     }
 }
 
-/// Carve a reserved range `[res_start, res_end)` out of any `E820_RAM` entries
-/// and append a `E820_RESERVED` entry for it.
-fn reserve_range(entries: &mut Vec<E820Entry, 64>, res_start: u64, res_end: u64) {
-    if res_end <= res_start {
-        return;
+/// Build a sanitized E820 map from `platform` regions and `reserved` ranges
+/// (`[start, end)`, always typed `E820_RESERVED`).
+pub fn build(platform: &[MemoryRegion], reserved: &[(u64, u64)]) -> Result<E820Map, E820Error> {
+    if platform.len() > MAX_PLATFORM_REGIONS {
+        return Err(E820Error::TooManyRegions);
     }
-    let mut updated: Vec<E820Entry, 64> = Vec::new();
-    for &entry in entries.iter() {
-        let e_start = entry.base.get();
-        let e_end = e_start.saturating_add(entry.length.get());
-        if entry.kind.get() != E820_RAM || e_end <= res_start || e_start >= res_end {
-            let _ = updated.push(entry);
+    if reserved.len() > MAX_RESERVATIONS {
+        return Err(E820Error::TooManyReservations);
+    }
+
+    let mut ranges: Vec<(u64, u64, u32), { MAX_PLATFORM_REGIONS + MAX_RESERVATIONS }> = Vec::new();
+    for r in platform {
+        let end = r.base.saturating_add(r.size);
+        if end > r.base {
+            let _ = ranges.push((r.base, end, region_kind(r.region_type)));
+        }
+    }
+    for &(start, end) in reserved {
+        if end > start {
+            let _ = ranges.push((start, end, E820_RESERVED));
+        }
+    }
+
+    let mut all: Vec<u64, MAX_ENTRIES> = Vec::new();
+    for &(start, end, _) in &ranges {
+        let _ = all.push(start);
+        let _ = all.push(end);
+    }
+    all.sort_unstable();
+    let mut points: Vec<u64, MAX_ENTRIES> = Vec::new();
+    for p in all {
+        if points.last() != Some(&p) {
+            let _ = points.push(p);
+        }
+    }
+
+    let mut map = E820Map::new();
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let kind = ranges
+            .iter()
+            .filter(|&&(s, e, _)| s <= a && b <= e)
+            .map(|&(_, _, k)| k)
+            .max_by_key(|&k| rank(k));
+        let Some(kind) = kind else {
+            continue;
+        };
+        if let Some(last) = map.last_mut()
+            && last.kind.get() == kind
+            && last.end() == a
+        {
+            last.length = U64::new(b - last.base.get());
             continue;
         }
-        if e_start < res_start {
-            let _ = updated.push(E820Entry::new(e_start, res_start - e_start, E820_RAM));
-        }
-        if e_end > res_end {
-            let _ = updated.push(E820Entry::new(res_end, e_end - res_end, E820_RAM));
-        }
+        // Cannot overflow: at most one entry per elementary interval.
+        let _ = map.push(E820Entry::new(a, b - a, kind));
     }
-    let _ = updated.push(E820Entry::new(
-        res_start,
-        res_end - res_start,
-        E820_RESERVED,
-    ));
-    sort_entries(&mut updated);
-    *entries = updated;
+    Ok(map)
 }
 
-/// Build the E820 table from the platform memory map, reserving low BIOS areas,
-/// `firmware_region`, and `bios_pool`.
-pub fn init(platform_map: &[MemoryRegion], firmware_region: (u64, u64), bios_pool: (u64, u64)) {
-    let mut entries: Vec<E820Entry, 64> = Vec::new();
-    for region in platform_map {
-        if region.size == 0 {
-            continue;
-        }
-        let _ = entries.push(E820Entry::new(
-            region.base,
-            region.size,
-            region_kind(region.region_type),
-        ));
-    }
-    sort_entries(&mut entries);
+/// Install the E820 map built from the platform map, reserving the legacy
+/// BIOS areas (`low_reserved`), the firmware image and the BIOS pool.
+pub fn init(
+    platform_map: &[MemoryRegion],
+    low_reserved: (u64, u64),
+    firmware_region: (u64, u64),
+    bios_pool: (u64, u64),
+) -> Result<(), E820Error> {
+    let map = build(platform_map, &[low_reserved, firmware_region, bios_pool])?;
 
-    // Reserve BIOS scratch (0x9E000) + EBDA (0x9FC00..0xA0000) + legacy hole (0xA0000..0x100000).
-    reserve_range(&mut entries, 0x0009_E000, 0x0010_0000);
-    // Reserve crabios code/data/stack.
-    reserve_range(&mut entries, firmware_region.0, firmware_region.1);
-    // Reserve crabios DMA/heap pool.
-    reserve_range(&mut entries, bios_pool.0, bios_pool.1);
-
-    log::info!("E820 memory map ({} entries):", entries.len());
-    for e in &entries {
+    log::info!("E820 memory map ({} entries):", map.len());
+    for e in &map {
         log::info!(
             "  {:#012x} - {:#012x} (type {})",
             e.base.get(),
-            e.base.get().saturating_add(e.length.get()),
+            e.end(),
             e.kind.get()
         );
     }
 
-    *E820_MAP.lock() = entries;
+    let mut st = STATE.lock();
+    st.map = map;
+    st.protected.clear();
+    let _ = st.protected.push(firmware_region);
+    let _ = st.protected.push(bios_pool);
+    Ok(())
 }
 
-/// Return entry `index` and whether more entries follow.
+/// Return entry `index` and the continuation index (0 after the last entry).
 pub fn get(index: usize) -> Option<(E820Entry, usize)> {
-    let map = E820_MAP.lock();
-    let entry = *map.get(index)?;
-    let next = if index + 1 < map.len() { index + 1 } else { 0 };
+    let st = STATE.lock();
+    let entry = *st.map.get(index)?;
+    let next = if index + 1 < st.map.len() {
+        index + 1
+    } else {
+        0
+    };
     Some((entry, next))
 }
 
-/// Compute conventional extended memory above 1 MiB (in KiB, capped for INT 15h AH=88h / E801h).
-pub fn extended_mem_kib_below_16m() -> u16 {
-    let map = E820_MAP.lock();
-    let mut bytes = 0u64;
-    for e in map.iter() {
-        let base = e.base.get();
-        if e.kind.get() == E820_RAM && (0x0010_0000..0x0100_0000).contains(&base) {
-            let end = base.saturating_add(e.length.get()).min(0x0100_0000);
-            bytes = bytes.saturating_add(end.saturating_sub(base));
+/// Whether `[start, end)` overlaps memory owned by `crabios`.
+pub fn overlaps_crabios(start: u64, end: u64) -> bool {
+    STATE
+        .lock()
+        .protected
+        .iter()
+        .any(|&(s, e)| start < e && end > s)
+}
+
+/// End of the contiguous RAM block containing `addr` (or `addr` if none).
+fn contiguous_ram_end(map: &[E820Entry], addr: u64) -> u64 {
+    map.iter()
+        .find(|e| e.kind.get() == E820_RAM && e.base.get() <= addr && addr < e.end())
+        .map_or(addr, E820Entry::end)
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// Sizes reported by `INT 15h AX=E801h`: (KiB of contiguous RAM between 1 MiB
+/// and 16 MiB, 64 KiB blocks of contiguous RAM between 16 MiB and 4 GiB).
+pub fn e801_sizes_of(map: &[E820Entry]) -> (u16, u16) {
+    let low_end = contiguous_ram_end(map, MIB).min(16 * MIB);
+    let low_kib = low_end.saturating_sub(MIB) / 1024;
+    let high_end = contiguous_ram_end(map, 16 * MIB).min(4096 * MIB);
+    let high_blocks = high_end.saturating_sub(16 * MIB) / (64 * 1024);
+    (low_kib as u16, high_blocks.min(u16::MAX as u64) as u16)
+}
+
+/// KiB of contiguous RAM above 1 MiB for `INT 15h AH=88h` (capped at 63 MiB).
+pub fn ext_mem_kib_of(map: &[E820Entry]) -> u16 {
+    let end = contiguous_ram_end(map, MIB).min(64 * MIB);
+    (end.saturating_sub(MIB) / 1024) as u16
+}
+
+pub fn e801_sizes() -> (u16, u16) {
+    e801_sizes_of(&STATE.lock().map)
+}
+
+pub fn ext_mem_kib() -> u16 {
+    ext_mem_kib_of(&STATE.lock().map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(base: u64, size: u64, region_type: RegionType) -> MemoryRegion {
+        MemoryRegion {
+            base,
+            size,
+            region_type,
         }
     }
-    (bytes / 1024).min(15 * 1024) as u16
+
+    fn entries(map: &E820Map) -> std::vec::Vec<(u64, u64, u32)> {
+        map.iter()
+            .map(|e| (e.base.get(), e.end(), e.kind.get()))
+            .collect()
+    }
+
+    #[test]
+    fn reservations_split_ram_and_never_overlap() {
+        let platform = [
+            region(0, 0x1000, RegionType::Reserved),
+            region(0x1000, 0x9F000, RegionType::Ram),
+            region(0xA0000, 0x60000, RegionType::Reserved),
+            region(0x10_0000, 0x1FF0_0000, RegionType::Ram),
+        ];
+        let map = build(&platform, &[(0x9FC00, 0x10_0000), (0x200_0000, 0x210_0000)]).unwrap();
+        assert_eq!(
+            entries(&map),
+            [
+                (0, 0x1000, E820_RESERVED),
+                (0x1000, 0x9FC00, E820_RAM),
+                (0x9FC00, 0x10_0000, E820_RESERVED),
+                (0x10_0000, 0x200_0000, E820_RAM),
+                (0x200_0000, 0x210_0000, E820_RESERVED),
+                (0x210_0000, 0x2000_0000, E820_RAM),
+            ]
+        );
+        for w in map.windows(2) {
+            assert!(w[0].end() <= w[1].base.get());
+        }
+    }
+
+    #[test]
+    fn overlapping_platform_regions_take_most_restrictive_type() {
+        let platform = [
+            region(0, 0x10000, RegionType::Ram),
+            region(0x8000, 0x10000, RegionType::AcpiNvs),
+            region(0xC000, 0x1000, RegionType::AcpiReclaimable),
+        ];
+        let map = build(&platform, &[]).unwrap();
+        assert_eq!(
+            entries(&map),
+            [(0, 0x8000, E820_RAM), (0x8000, 0x18000, E820_NVS)]
+        );
+    }
+
+    #[test]
+    fn too_many_regions_is_an_error() {
+        let platform = [region(0, 0x1000, RegionType::Ram); MAX_PLATFORM_REGIONS + 1];
+        assert_eq!(build(&platform, &[]), Err(E820Error::TooManyRegions));
+    }
+
+    #[test]
+    fn legacy_sizes_stop_at_holes() {
+        let platform = [
+            region(0x1000, 0x9E000, RegionType::Ram),
+            region(0x10_0000, 0x7F0_0000, RegionType::Ram), // 1 MiB .. 128 MiB
+        ];
+        // crabios image at 32 MiB splits the RAM above 16 MiB.
+        let map = build(&platform, &[(0x200_0000, 0x210_0000)]).unwrap();
+        assert_eq!(e801_sizes_of(&map), (15 * 1024, 256));
+        assert_eq!(ext_mem_kib_of(&map), 31 * 1024);
+    }
 }
