@@ -44,33 +44,27 @@ jobs:
       - name: Run Clippy (firmware + xtask)
         run: |
           cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
+          cargo clippy --workspace --target x86_64-unknown-none --features crabios-core/ext4 -- -D warnings
+          cargo clippy -p crabios-core --tests --target x86_64-unknown-linux-gnu -- -D warnings
           cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
 
-  driver-and-boot-tests:
-    name: Shared driver & boot unit tests (crabefi-drivers + crabefi-boot)
+  unit-tests:
+    name: Unit tests
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Checkout shared CrabEFI crates
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: ArthurHeymans/CrabEFI
-          ref: crabios-shared-crates
-          path: .crabefi
-          persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-      - name: Run crabefi-drivers & crabefi-boot unit tests
-        working-directory: .crabefi
+      - name: Run crabios-core and xtask unit tests
         run: |
-          cargo test -p crabefi-drivers --features "xhci ui"
-          cargo test -p crabefi-boot --features ext4
+          cargo test -p crabios-core --lib --target x86_64-unknown-linux-gnu
+          cargo test --manifest-path xtask/Cargo.toml
 
   qemu-and-panic-audit:
-    name: Panic-free audit & QEMU Q35 + coreboot test
+    name: Abort audit & QEMU Q35 + coreboot scenarios
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -79,10 +73,11 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-      - name: Install QEMU, zstd, and cbfstool
+      - name: Install QEMU, coreboot and disk image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 zstd coreboot-utils binutils
-      - name: Build, verify panic-free BIOS runtime, and boot in QEMU Q35
+          sudo apt-get install -y qemu-system-x86 zstd coreboot-utils binutils \
+            dosfstools mtools syslinux syslinux-common
+      - name: Build, audit the BIOS runtime, and run the QEMU scenarios
         run: |
           cargo run --manifest-path xtask/Cargo.toml -- test-qemu
