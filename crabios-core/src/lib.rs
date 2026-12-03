@@ -13,6 +13,8 @@ pub mod allocator;
 pub mod bios;
 pub mod bregs;
 pub mod dispatch;
+#[cfg(feature = "native-boot")]
+pub mod linux_boot;
 pub mod platform;
 pub mod shim16;
 
@@ -21,10 +23,12 @@ use crabefi_drivers::drivers::{keyboard, pci, serial, storage};
 use crabefi_drivers::time;
 use crabefi_memmap::{MemoryRegion, RegionType};
 
+#[cfg(feature = "native-boot")]
+pub use platform::DirectLinuxConfig;
 pub use platform::{
-    BlockDevice, BlockDeviceInfo, BlockError, ConsoleInput, DebugOutput, Key, KeyState,
-    MemoryRegion as BiosMemoryRegion, MemoryType, PciEcamRegion, PlatformConfig, ResetHandler,
-    Timer,
+    BlockDevice, BlockDeviceInfo, BlockError, ConsoleInput, DebugOutput, FramebufferConfig, Key,
+    KeyState, MemoryRegion as BiosMemoryRegion, MemoryType, PciEcamRegion, PlatformConfig,
+    ResetHandler, Timer,
 };
 
 /// Select a 4 KiB-aligned `size`-byte reserved pool below 4 GiB that avoids
@@ -102,12 +106,22 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
     );
     allocator::init(pool_base);
 
-    // 3. Build E820 memory map (reserving low BIOS areas, firmware, and pool).
+    // 3. Initialize display (linear framebuffer + legacy VGA text 0xB8000) and E820 map.
+    bios::display::init(config.framebuffer);
     bios::e820::init(
         config.memory_map,
         config.firmware_region,
         (pool_base, pool_end),
     );
+
+    // Optional direct Linux bzImage boot (bypassing MBR/INT 19h).
+    #[cfg(feature = "native-boot")]
+    if let Some(ref linux_cfg) = config.direct_linux {
+        match linux_boot::boot_bzimage(linux_cfg, config.framebuffer) {
+            Ok(never) => never,
+            Err(err) => log::error!("Direct Linux boot failed: {:?}, falling back to BIOS", err),
+        }
+    }
 
     // 4. Initialize PCI & bind shared `crabefi-drivers` (NVMe, AHCI, SDHCI, USB).
     if !config.pci_ecam_regions.is_empty() {

@@ -2,10 +2,12 @@
 //! and serial console input.
 
 use crabefi_drivers::drivers::{keyboard_common, serial};
+use crabefi_drivers::exec;
 
 use crate::bregs::Bregs;
 
 fn poll_key() -> Option<u16> {
+    exec::poll_background();
     if let Some((scancode, unicode_char)) = keyboard_common::try_read_key() {
         let ascii = if unicode_char <= 0x7F {
             unicode_char as u8
@@ -33,6 +35,7 @@ pub fn handle(regs: &mut Bregs) {
         },
         // AH=01h / 11h: Check for keystroke (non-blocking)
         0x01 | 0x11 => {
+            exec::poll_background();
             if keyboard_common::is_pending() || serial::has_input() {
                 regs.clear_zf();
             } else {

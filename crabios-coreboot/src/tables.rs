@@ -1,6 +1,7 @@
-//! Minimal `zerocopy` coreboot table parser (memory map + forward tag).
+//! Minimal `zerocopy` coreboot table parser (memory map, framebuffer, forward tag).
 
 use crabefi_memmap::{MemoryRegion, RegionType};
+use crabefi_ui::FramebufferConfig;
 use heapless::Vec;
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
@@ -8,6 +9,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 const LB_HEADER_SIGNATURE: [u8; 4] = *b"LBIO";
 const LB_TAG_MEMORY: u32 = 0x0001;
 const LB_TAG_FORWARD: u32 = 0x0011;
+const LB_TAG_FRAMEBUFFER: u32 = 0x0012;
 
 const LB_MEM_RAM: u32 = 1;
 const LB_MEM_ACPI: u32 = 3;
@@ -47,6 +49,31 @@ struct LbMemoryRange {
     kind: U32,
 }
 
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct LbFramebuffer {
+    tag: U32,
+    size: U32,
+    physical_address: U64,
+    x_resolution: U32,
+    y_resolution: U32,
+    bytes_per_line: U32,
+    bits_per_pixel: u8,
+    red_mask_pos: u8,
+    red_mask_size: u8,
+    green_mask_pos: u8,
+    green_mask_size: u8,
+    blue_mask_pos: u8,
+    blue_mask_size: u8,
+    reserved_mask_pos: u8,
+    reserved_mask_size: u8,
+}
+
+pub struct CorebootTables {
+    pub memory_map: Vec<MemoryRegion, 64>,
+    pub framebuffer: Option<FramebufferConfig>,
+}
+
 /// Locate the coreboot table header (checking `hint`, then `0x0000..0x1000` and `0xF0000..0x100000`).
 fn find_header(hint: u64) -> Option<u64> {
     let check = |addr: u64| -> bool {
@@ -78,11 +105,15 @@ fn find_header(hint: u64) -> Option<u64> {
     None
 }
 
-/// Parse coreboot's memory map into up to 64 [`MemoryRegion`] entries.
-pub fn parse_memory_map(hint: u64) -> Vec<MemoryRegion, 64> {
+/// Parse coreboot's memory map and optional linear framebuffer record.
+pub fn parse_tables(hint: u64) -> CorebootTables {
     let mut regions: Vec<MemoryRegion, 64> = Vec::new();
+    let mut framebuffer: Option<FramebufferConfig> = None;
     let Some(mut hdr_addr) = find_header(hint) else {
-        return regions;
+        return CorebootTables {
+            memory_map: regions,
+            framebuffer,
+        };
     };
 
     // Follow at most 4 forwarding records.
@@ -143,6 +174,30 @@ pub fn parse_memory_map(hint: u64) -> Vec<MemoryRegion, 64> {
                         entry_off += entry_size;
                     }
                 }
+                LB_TAG_FRAMEBUFFER if rec_size as usize >= core::mem::size_of::<LbFramebuffer>() => {
+                    let fb_bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            cursor as *const u8,
+                            core::mem::size_of::<LbFramebuffer>(),
+                        )
+                    };
+                    if let Ok((fb, _)) = LbFramebuffer::read_from_prefix(fb_bytes) {
+                        let bpp_bytes = (fb.bits_per_pixel / 8).max(1) as u32;
+                        framebuffer = Some(FramebufferConfig {
+                            physical_address: fb.physical_address.get(),
+                            width: fb.x_resolution.get(),
+                            height: fb.y_resolution.get(),
+                            stride: fb.bytes_per_line.get() / bpp_bytes,
+                            bits_per_pixel: fb.bits_per_pixel,
+                            red_mask_pos: fb.red_mask_pos,
+                            red_mask_size: fb.red_mask_size,
+                            green_mask_pos: fb.green_mask_pos,
+                            green_mask_size: fb.green_mask_size,
+                            blue_mask_pos: fb.blue_mask_pos,
+                            blue_mask_size: fb.blue_mask_size,
+                        });
+                    }
+                }
                 _ => {}
             }
 
@@ -156,5 +211,8 @@ pub fn parse_memory_map(hint: u64) -> Vec<MemoryRegion, 64> {
         }
     }
 
-    regions
+    CorebootTables {
+        memory_map: regions,
+        framebuffer,
+    }
 }

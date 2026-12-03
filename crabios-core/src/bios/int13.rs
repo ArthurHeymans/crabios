@@ -118,6 +118,40 @@ pub fn read_lba(dl: u8, lba: u64, count: u16, dest_phys: u64) -> Result<(), u8> 
     Ok(())
 }
 
+/// Write `count` 512-byte sectors to BIOS drive `dl` starting at `lba` from `src_phys`.
+pub fn write_lba(dl: u8, lba: u64, count: u16, src_phys: u64) -> Result<(), u8> {
+    if dl < 0x80 {
+        return Err(DISK_RET_EPARAM);
+    }
+    let idx = (dl - 0x80) as usize;
+    let (id, sector_size) = {
+        let table = DRIVES.lock();
+        let entry = table.get(idx).ok_or(DISK_RET_EPARAM)?;
+        (entry.id, entry.sector_size as usize)
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    if sector_size == 0 || sector_size != 512 {
+        return Err(DISK_RET_EPARAM);
+    }
+
+    let total_bytes = (count as usize) * 512;
+    let mut bounce = vec![0u8; total_bytes];
+    // SAFETY: `src_phys` is the real-mode caller's buffer address in identity-mapped RAM.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src_phys as *const u8, bounce.as_mut_ptr(), total_bytes);
+    }
+    let ok = storage::with_disk(id, |disk| disk.write_blocks(lba, count as u32, &bounce))
+        .ok()
+        .and_then(|res| res.ok())
+        .is_some();
+    if !ok {
+        return Err(DISK_RET_ECONTROLLER);
+    }
+    Ok(())
+}
+
 fn finish(regs: &mut Bregs, status: u8) {
     *LAST_STATUS.lock() = status;
     regs.set_ah(status);
@@ -152,6 +186,23 @@ pub fn handle(regs: &mut Bregs) {
             let lba = (cylinder * 255 + head) * 63 + (sector - 1);
             let dest_phys = Bregs::far_to_phys(regs.es, regs.bx());
             match read_lba(dl, lba, count, dest_phys) {
+                Ok(()) => finish(regs, DISK_RET_SUCCESS),
+                Err(e) => finish(regs, e),
+            }
+        }
+        // AH=03h: CHS Write Sectors
+        0x03 => {
+            let count = regs.al() as u16;
+            let sector = (regs.cl() & 0x3F) as u64;
+            let cylinder = (((regs.cl() & 0xC0) as u64) << 2) | (regs.ch() as u64);
+            let head = regs.dh() as u64;
+            if sector == 0 {
+                finish(regs, DISK_RET_EPARAM);
+                return;
+            }
+            let lba = (cylinder * 255 + head) * 63 + (sector - 1);
+            let src_phys = Bregs::far_to_phys(regs.es, regs.bx());
+            match write_lba(dl, lba, count, src_phys) {
                 Ok(()) => finish(regs, DISK_RET_SUCCESS),
                 Err(e) => finish(regs, e),
             }
@@ -203,6 +254,30 @@ pub fn handle(regs: &mut Bregs) {
             }
             let dest_phys = Bregs::far_to_phys(dap.buf_seg.get(), dap.buf_off.get());
             match read_lba(dl, dap.lba.get(), dap.count.get(), dest_phys) {
+                Ok(()) => finish(regs, DISK_RET_SUCCESS),
+                Err(e) => finish(regs, e),
+            }
+        }
+        // AH=43h: Extended Write Sectors (LBA)
+        0x43 => {
+            let dap_phys = Bregs::far_to_phys(regs.ds, regs.si());
+            // SAFETY: Caller passed a valid 16-byte DAP at DS:SI.
+            let dap_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    dap_phys as *const u8,
+                    core::mem::size_of::<DiskAddressPacket>(),
+                )
+            };
+            let Ok((dap, _)) = DiskAddressPacket::read_from_prefix(dap_bytes) else {
+                finish(regs, DISK_RET_EPARAM);
+                return;
+            };
+            if dap.size < 16 {
+                finish(regs, DISK_RET_EPARAM);
+                return;
+            }
+            let src_phys = Bregs::far_to_phys(dap.buf_seg.get(), dap.buf_off.get());
+            match write_lba(dl, dap.lba.get(), dap.count.get(), src_phys) {
                 Ok(()) => finish(regs, DISK_RET_SUCCESS),
                 Err(e) => finish(regs, e),
             }

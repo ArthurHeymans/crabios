@@ -6,13 +6,15 @@ license.workspace = true
 description = "A platform-agnostic legacy x86 BIOS library in Rust"
 
 [features]
-default = ["xhci"]
+default = ["xhci", "native-boot"]
 xhci = ["crabefi-drivers/xhci"]
+native-boot = []
 global-allocator = []
 
 [dependencies]
 crabefi-drivers = { workspace = true }
 crabefi-memmap = { workspace = true }
+crabefi-ui = { workspace = true }
 heapless = { workspace = true }
 linked_list_allocator = { workspace = true }
 log = { workspace = true }

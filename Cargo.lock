@@ -77,11 +77,20 @@ name = "crabefi-runtime-abi"
 version = "0.1.0"
 
 [[package]]
+name = "crabefi-ui"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "log",
+]
+
+[[package]]
 name = "crabios-core"
 version = "0.1.0"
 dependencies = [
  "crabefi-drivers",
  "crabefi-memmap",
+ "crabefi-ui",
  "heapless",
  "linked_list_allocator",
  "log",
@@ -96,6 +105,7 @@ version = "0.1.0"
 dependencies = [
  "crabefi-drivers",
  "crabefi-memmap",
+ "crabefi-ui",
  "crabios-core",
  "heapless",
  "log",

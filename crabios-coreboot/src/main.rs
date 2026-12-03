@@ -85,9 +85,9 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
         freq_hz: crabefi_drivers::time::counter_frequency().max(1_000_000),
     };
 
-    let memmap = tables::parse_memory_map(coreboot_table_hint);
+    let cb = tables::parse_tables(coreboot_table_hint);
     assert!(
-        !memmap.is_empty(),
+        !cb.memory_map.is_empty(),
         "failed to parse coreboot memory map (hint={:#x})",
         coreboot_table_hint
     );
@@ -98,14 +98,16 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
 
     let mut no_platform_blocks: [&mut dyn crabios_core::BlockDevice; 0] = [];
     let config = PlatformConfig {
-        memory_map: memmap.as_slice(),
+        memory_map: cb.memory_map.as_slice(),
         timer: &timer,
         firmware_region: (fw_start, fw_end),
         pml4_phys,
+        framebuffer: cb.framebuffer,
         debug_output: None,
         pci_ecam_regions: &[],
         block_devices: &mut no_platform_blocks,
         reset: None,
+        direct_linux: None,
     };
 
     crabios_core::init_platform(config)

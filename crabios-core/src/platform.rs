@@ -4,10 +4,22 @@
 pub use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
 pub use crabefi_drivers::platform::{ConsoleInput, DebugOutput, Key, KeyState, PciEcamRegion, Timer};
 pub use crabefi_memmap::{MemoryRegion, RegionType as MemoryType};
+pub use crabefi_ui::FramebufferConfig;
 
 /// Platform reset handler.
 pub trait ResetHandler {
     fn reset(&self) -> !;
+}
+
+/// Optional direct Linux `bzImage` boot configuration (when `native-boot` is enabled).
+#[cfg(feature = "native-boot")]
+pub struct DirectLinuxConfig<'a> {
+    /// Raw Linux x86_64 `bzImage` bytes.
+    pub kernel: &'a [u8],
+    /// Optional initramfs / initrd bytes.
+    pub initrd: Option<&'a [u8]>,
+    /// Kernel command line (NUL termination added automatically).
+    pub cmdline: &'a str,
 }
 
 /// Configuration supplied by the embedding firmware to [`crate::init_platform`].
@@ -22,6 +34,8 @@ pub struct PlatformConfig<'a> {
     /// Physical address of the 64-bit identity-mapped PML4 (< 4 GiB) used by
     /// the 16-bit <-> 64-bit BIOS trampoline.
     pub pml4_phys: u64,
+    /// Optional linear framebuffer (e.g. from coreboot `LB_TAG_FRAMEBUFFER` or `fstart`).
+    pub framebuffer: Option<FramebufferConfig>,
     /// Optional debug output sink (e.g., serial + CBMEM console).
     pub debug_output: Option<&'static mut dyn DebugOutput>,
     /// Optional PCIe ECAM regions (falls back to legacy 0xCF8/0xCFC if empty).
@@ -30,4 +44,7 @@ pub struct PlatformConfig<'a> {
     pub block_devices: &'a mut [&'a mut dyn BlockDevice],
     /// Optional reset handler.
     pub reset: Option<&'a dyn ResetHandler>,
+    /// Optional direct Linux `bzImage` to boot immediately (bypassing MBR/INT 19h).
+    #[cfg(feature = "native-boot")]
+    pub direct_linux: Option<DirectLinuxConfig<'a>>,
 }

@@ -1,5 +1,6 @@
 //! Legacy BIOS data structures (IVT, BDA, EBDA) and interrupt handlers.
 
+pub mod display;
 pub mod e820;
 pub mod int10;
 pub mod int13;

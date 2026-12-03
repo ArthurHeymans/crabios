@@ -15,6 +15,7 @@ license = "Apache-2.0 OR MIT"
 [workspace.dependencies]
 crabefi-drivers = { path = "../CrabEFI-crabios/crabefi-drivers" }
 crabefi-memmap = { path = "../CrabEFI-crabios/crabefi-memmap" }
+crabefi-ui = { path = "../CrabEFI-crabios/crabefi-ui" }
 log = "0.4"
 spin = "0.12"
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

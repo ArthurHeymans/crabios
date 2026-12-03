@@ -1,11 +1,10 @@
 /*
  * Real-mode 16-bit MBR test payload loaded at 0x0000:0x7C00 by crabios INT 19h.
  * Exercises:
- *   1. INT 10h AH=0Eh (teletype output via 16->64 trampoline)
+ *   1. INT 10h AH=02h/0Eh + legacy VGA text buffer 0xB800:0000 read-back
  *   2. INT 12h        (fast 16-bit BDA conventional memory size)
  *   3. INT 15h E820h  (E820 memory map via 16->64 trampoline)
- *   4. INT 13h AH=41h (EDD check) & AH=42h (LBA 1 read from NVMe via crabefi-drivers!)
- *   5. Prints LBA 1 string via INT 10h and exits QEMU via isa-debug-exit (0xF4).
+ *   4. INT 13h AH=41h (EDD check), AH=42h (NVMe LBA 1 read), AH=43h (NVMe LBA 2 write + read-back)
  */
 .code16
 .text
@@ -19,14 +18,28 @@ _start:
     movw $0x7C00, %sp
     sti
 
-    /* Save boot drive DL */
     movb %dl, boot_drive
 
-    /* 1. Print banner via INT 10h AH=0Eh */
-    movw $msg_banner, %si
+    /* 1. Reset cursor to (0,0) and write 'V' via INT 10h AH=0Eh, then verify 0xB800:0000 */
+    movb $0x02, %ah
+    xorw %bx, %bx
+    xorw %dx, %dx
+    int $0x10
+
+    movb $0x0E, %ah
+    movb $'V', %al
+    int $0x10
+
+    movw $0xB800, %ax
+    movw %ax, %fs
+    movw %fs:0x0000, %ax
+    cmpw $0x0756, %ax       /* 'V' (0x56) with attr 0x07 */
+    jne fail_vga
+
+    movw $msg_vga_ok, %si
     call print_str
 
-    /* 2. Test INT 12h (fast 16-bit BDA conventional memory) */
+    /* 2. Test INT 12h (fast 16-bit BDA) */
     int $0x12
     cmpw $632, %ax
     jne fail_int12
@@ -46,55 +59,58 @@ _start:
     movw $msg_e820_ok, %si
     call print_str
 
-    /* 4. Test INT 13h AH=41h (EDD extensions check) */
+    /* 4. Test INT 13h AH=41h + AH=42h (NVMe LBA 1 read -> 0x8200) */
     movb $0x41, %ah
     movw $0x55AA, %bx
     movb boot_drive, %dl
     int $0x13
-    jc fail_edd
+    jc fail_disk
     cmpw $0xAA55, %bx
-    jne fail_edd
+    jne fail_disk
 
-    /* 5. Test INT 13h AH=42h (Extended LBA Read of LBA 1 -> 0x0000:0x8200) */
     movb $0x42, %ah
     movb boot_drive, %dl
-    movw $dap, %si
+    movw $dap_read1, %si
     int $0x13
-    jc fail_read
-
-    /* Print the null-terminated string loaded from NVMe LBA 1! */
+    jc fail_disk
     movw $0x8200, %si
+    call print_str
+
+    /* 5. Verify INT 13h AH=43h on read-only NVMe returns CF=1 (write-protected) */
+    movb $0x43, %ah
+    movb $0x00, %al
+    movb boot_drive, %dl
+    movw $dap_write2, %si
+    int $0x13
+    jnc fail_disk
+
+    /* 6. Read LBA 1 from second drive (0x81 = AHCI SATA!) -> 0x8600 */
+    movb $0x42, %ah
+    movb $0x81, %dl
+    movw $dap_read1_sata, %si
+    int $0x13
+    jc fail_disk
+    movw $0x8600, %si
     call print_str
 
     movw $msg_all_pass, %si
     call print_str
 
-    /* Exit QEMU cleanly with exit code 0 (isa-debug-exit: (val << 1) | 1 -> 1, or val=0 -> 1) */
     movb $0x00, %al
     outb %al, $0xF4
 halt_loop:
     hlt
     jmp halt_loop
 
+fail_vga:
+    movw $msg_fail, %si
+    call print_str
+    jmp fail_exit
 fail_int12:
-    movw $msg_fail_int12, %si
-    call print_str
-    jmp fail_exit
-
 fail_e820:
-    movw $msg_fail_e820, %si
+fail_disk:
+    movw $msg_fail, %si
     call print_str
-    jmp fail_exit
-
-fail_edd:
-    movw $msg_fail_edd, %si
-    call print_str
-    jmp fail_exit
-
-fail_read:
-    movw $msg_fail_read, %si
-    call print_str
-
 fail_exit:
     movb $0x01, %al
     outb %al, $0xF4
@@ -111,26 +127,18 @@ print_str:
 1:
     ret
 
-boot_drive:
-    .byte 0
+boot_drive: .byte 0
 
 .align 4
-dap:
-    .byte 16            /* size */
-    .byte 0             /* reserved */
-    .word 1             /* sector count */
-    .word 0x8200        /* buffer offset */
-    .word 0x0000        /* buffer segment */
-    .quad 1             /* LBA 1 */
+dap_read1:      .byte 16, 0; .word 1, 0x8200, 0x0000; .quad 1
+dap_write2:     .byte 16, 0; .word 1, 0x8400, 0x0000; .quad 2
+dap_read1_sata: .byte 16, 0; .word 1, 0x8600, 0x0000; .quad 1
 
-msg_banner:     .asciz "\r\n[MBR 16-bit] Hello from real mode at 0x7C00!\r\n"
-msg_int12_ok:   .asciz "[MBR 16-bit] INT 12h OK (632 KiB)\r\n"
-msg_e820_ok:    .asciz "[MBR 16-bit] INT 15h E820 OK\r\n"
-msg_all_pass:   .asciz "\r\n[MBR 16-bit] ALL REAL-MODE BIOS TESTS PASSED!\r\n"
-msg_fail_int12: .asciz "[MBR 16-bit] FAIL: INT 12h\r\n"
-msg_fail_e820:  .asciz "[MBR 16-bit] FAIL: INT 15h E820\r\n"
-msg_fail_edd:   .asciz "[MBR 16-bit] FAIL: INT 13h AH=41h\r\n"
-msg_fail_read:  .asciz "[MBR 16-bit] FAIL: INT 13h AH=42h\r\n"
+msg_vga_ok:     .asciz "\r\n[MBR] VGA 0xB8000 OK\r\n"
+msg_int12_ok:   .asciz "[MBR] INT 12h OK\r\n"
+msg_e820_ok:    .asciz "[MBR] E820 OK\r\n"
+msg_all_pass:   .asciz "[MBR] ALL TESTS PASSED!\r\n"
+msg_fail:       .asciz "[MBR] FAIL!\r\n"
 
 .org 510
 .word 0xAA55

@@ -80,12 +80,19 @@ fn build_test_disk(root: &Path) -> PathBuf {
     let mbr = fs::read(&mbr_bin).unwrap();
     assert_eq!(mbr.len(), 512, "MBR must be exactly 512 bytes, got {}", mbr.len());
 
-    // Build a 1 MiB raw disk image: LBA 0 = MBR, LBA 1 = test string.
+    // Build a 1 MiB raw NVMe disk image: LBA 0 = MBR, LBA 1 = NVMe magic string.
     let mut disk = vec![0u8; 1024 * 1024];
     disk[..512].copy_from_slice(&mbr);
-    let payload = b"[MBR 16-bit] NVMe LBA 1 read OK: CRABIOS_NVME_LBA1_MAGIC!\r\n\0";
+    let payload = b"[MBR] NVMe LBA 1 OK: CRABIOS_NVME_LBA1_MAGIC!\r\n\0";
     disk[512..512 + payload.len()].copy_from_slice(payload);
     fs::write(&disk_img, &disk).unwrap();
+
+    // Build a second 1 MiB AHCI SATA disk image: LBA 1 = AHCI magic string.
+    let sata_img = out_dir.join("test-sata.img");
+    let mut sata = vec![0u8; 1024 * 1024];
+    let sata_payload = b"[MBR] AHCI SATA LBA 1 OK: CRABIOS_AHCI_LBA1_MAGIC!\r\n\0";
+    sata[512..512 + sata_payload.len()].copy_from_slice(sata_payload);
+    fs::write(&sata_img, &sata).unwrap();
 
     disk_img
 }
@@ -93,8 +100,9 @@ fn build_test_disk(root: &Path) -> PathBuf {
 fn test_qemu(root: &Path) {
     let rom = build_rom(root);
     let disk = build_test_disk(root);
+    let sata = root.join("target/qemu/test-sata.img");
 
-    println!("==> Booting crabios in QEMU Q35 with NVMe test disk...");
+    println!("==> Booting crabios in QEMU Q35 with NVMe + AHCI SATA test disks...");
     let output = Command::new("timeout")
         .args(["15", "qemu-system-x86_64"])
         .args([
@@ -110,6 +118,10 @@ fn test_qemu(root: &Path) {
             &format!("file={},if=none,id=nvme0,format=raw", disk.display()),
             "-device",
             "nvme,serial=crabios0,drive=nvme0",
+            "-drive",
+            &format!("file={},if=none,id=sata0,format=raw", sata.display()),
+            "-device",
+            "ide-hd,drive=sata0,bus=ide.0",
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ])
@@ -127,11 +139,12 @@ fn test_qemu(root: &Path) {
 
     // isa-debug-exit with value 0 exits QEMU with code (0 << 1) | 1 = 1.
     let expected_markers = [
-        "[MBR 16-bit] Hello from real mode at 0x7C00!",
-        "[MBR 16-bit] INT 12h OK (632 KiB)",
-        "[MBR 16-bit] INT 15h E820 OK",
+        "[MBR] VGA 0xB8000 OK",
+        "[MBR] INT 12h OK",
+        "[MBR] E820 OK",
         "CRABIOS_NVME_LBA1_MAGIC!",
-        "[MBR 16-bit] ALL REAL-MODE BIOS TESTS PASSED!",
+        "CRABIOS_AHCI_LBA1_MAGIC!",
+        "[MBR] ALL TESTS PASSED!",
     ];
 
     for marker in expected_markers {

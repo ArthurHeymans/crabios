@@ -9,6 +9,7 @@ description = "crabios as a standalone x86_64 coreboot payload"
 crabios-core = { path = "../crabios-core", features = ["global-allocator", "xhci"] }
 crabefi-drivers = { workspace = true }
 crabefi-memmap = { workspace = true }
+crabefi-ui = { workspace = true }
 heapless = { workspace = true }
 log = { workspace = true }
 zerocopy = { workspace = true }
