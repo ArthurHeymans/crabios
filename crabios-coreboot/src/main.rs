@@ -107,7 +107,10 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
         pci_ecam_regions: &[],
         block_devices: &mut no_platform_blocks,
         reset: None,
-        direct_linux: None,
+        native_boot: Some(crabios_core::NativeBootConfig {
+            try_before_mbr: true,
+            acpi_rsdp: None,
+        }),
     };
 
     crabios_core::init_platform(config)

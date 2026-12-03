@@ -11,15 +11,18 @@ pub trait ResetHandler {
     fn reset(&self) -> !;
 }
 
-/// Optional direct Linux `bzImage` boot configuration (when `native-boot` is enabled).
+/// Optional direct Linux boot policy (when `native-boot` is enabled).
+///
+/// Uses the shared `crabefi-boot` crate (`fs`, `bls`, `grub`, `linux_boot`) to
+/// scan GPT/FAT/ext4 partitions for BLS (`loader/entries/*.conf`) or `grub.cfg`
+/// Linux entries and boot them directly before falling back to legacy `INT 19h`.
 #[cfg(feature = "native-boot")]
-pub struct DirectLinuxConfig<'a> {
-    /// Raw Linux x86_64 `bzImage` bytes.
-    pub kernel: &'a [u8],
-    /// Optional initramfs / initrd bytes.
-    pub initrd: Option<&'a [u8]>,
-    /// Kernel command line (NUL termination added automatically).
-    pub cmdline: &'a str,
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeBootConfig {
+    /// Scan discovered storage disks for BLS / GRUB Linux entries before MBR boot.
+    pub try_before_mbr: bool,
+    /// Optional ACPI RSDP physical address to pass in Linux `boot_params`.
+    pub acpi_rsdp: Option<u64>,
 }
 
 /// Configuration supplied by the embedding firmware to [`crate::init_platform`].
@@ -44,7 +47,7 @@ pub struct PlatformConfig<'a> {
     pub block_devices: &'a mut [&'a mut dyn BlockDevice],
     /// Optional reset handler.
     pub reset: Option<&'a dyn ResetHandler>,
-    /// Optional direct Linux `bzImage` to boot immediately (bypassing MBR/INT 19h).
+    /// Optional direct Linux boot configuration (shared `crabefi-boot` BLS/GRUB/bzImage).
     #[cfg(feature = "native-boot")]
-    pub direct_linux: Option<DirectLinuxConfig<'a>>,
+    pub native_boot: Option<NativeBootConfig>,
 }

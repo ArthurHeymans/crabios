@@ -24,7 +24,7 @@ use crabefi_drivers::time;
 use crabefi_memmap::{MemoryRegion, RegionType};
 
 #[cfg(feature = "native-boot")]
-pub use platform::DirectLinuxConfig;
+pub use platform::NativeBootConfig;
 pub use platform::{
     BlockDevice, BlockDeviceInfo, BlockError, ConsoleInput, DebugOutput, FramebufferConfig, Key,
     KeyState, MemoryRegion as BiosMemoryRegion, MemoryType, PciEcamRegion, PlatformConfig,
@@ -113,15 +113,8 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
         config.firmware_region,
         (pool_base, pool_end),
     );
-
-    // Optional direct Linux bzImage boot (bypassing MBR/INT 19h).
     #[cfg(feature = "native-boot")]
-    if let Some(ref linux_cfg) = config.direct_linux {
-        match linux_boot::boot_bzimage(linux_cfg, config.framebuffer) {
-            Ok(never) => never,
-            Err(err) => log::error!("Direct Linux boot failed: {:?}, falling back to BIOS", err),
-        }
-    }
+    linux_boot::init();
 
     // 4. Initialize PCI & bind shared `crabefi-drivers` (NVMe, AHCI, SDHCI, USB).
     if !config.pci_ecam_regions.is_empty() {
@@ -142,7 +135,15 @@ pub fn init_platform(config: PlatformConfig<'_>) -> ! {
     // Initialize PS/2 keyboard if present.
     keyboard::init();
 
-    // 5. Snapshot discovered storage devices as BIOS INT 13h drives (0x80..).
+    // 5. Optional direct Linux boot via shared `crabefi-boot` (GPT/FAT/ext4 + BLS/GRUB).
+    #[cfg(feature = "native-boot")]
+    if let Some(nb) = config.native_boot
+        && nb.try_before_mbr
+    {
+        linux_boot::try_discover_and_boot(nb.acpi_rsdp, config.framebuffer.as_ref());
+    }
+
+    // 6. Snapshot discovered storage devices as BIOS INT 13h drives (0x80..).
     let num_drives = bios::int13::init_drives();
 
     // 6. Install 16-bit real-mode shim in 0xF0000 and populate IVT + BDA.

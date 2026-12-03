@@ -1,180 +1,266 @@
-//! Direct 64-bit Linux `bzImage` boot protocol (optional `native-boot` feature).
+//! Direct Linux boot powered by the shared `crabefi-boot` crate
+//! (`fs`, `bls`, `grub`, `linux_boot`).
 //!
-//! Bypasses MBR/GRUB when `PlatformConfig::direct_linux` is supplied:
-//! 1. Parses the Linux x86 boot header (`HdrS` magic at offset `0x202`).
-//! 2. Copies the protected-mode kernel payload to `code32_start` (default `0x100000`).
-//! 3. Copies the command line to `0x4B000` and optional initrd to `0x0100_0000` (16 MiB).
-//! 4. Populates the Linux zero-page (`boot_params` at `0x90000`) with `crabios`'s
-//!    E820 map and optional linear framebuffer `screen_info` (`VIDEO_TYPE_VLFB`).
-//! 5. Jumps to 64-bit Linux entry (`code32_start + 0x200`) with `RSI = boot_params`.
+//! Implements [`crabefi_boot::linux_boot::LinuxMemoryBackend`] over `crabios`'s
+//! E820 memory map so `crabios` and `CrabEFI` share identical GPT/FAT/ext4,
+//! BLS, `grub.cfg`, and `bzImage` loading code.
 
+use core::ops::RangeInclusive;
+
+use crabefi_boot::bls;
+use crabefi_boot::fs::boot::{self as boot_fs, BootFilesystem, Kind as FsKind};
+use crabefi_boot::fs::gpt;
+use crabefi_boot::grub;
+use crabefi_boot::linux_boot::{self, BootParams, E820MapError, LinuxMemoryBackend, Placement};
+use crabefi_drivers::dma::PAGE_SIZE;
+use crabefi_drivers::drivers::storage;
+use crabefi_memmap::{MemoryRegion, RegionType};
 use crabefi_ui::FramebufferConfig;
-use zerocopy::IntoBytes;
+use heapless::Vec;
+use spin::Mutex;
 
 use crate::bios::e820;
-use crate::platform::DirectLinuxConfig;
 
-const BOOT_PARAMS_ADDR: u64 = 0x0009_0000;
-const CMDLINE_ADDR: u64 = 0x0004_B000;
-const DEFAULT_KERNEL_LOAD_ADDR: u64 = 0x0010_0000;
-const DEFAULT_INITRD_LOAD_ADDR: u64 = 0x0100_0000;
-const LINUX_HDR_MAGIC: [u8; 4] = *b"HdrS";
+/// Tracks physical ranges claimed during a direct Linux load so kernel, initrd,
+/// boot_params, and cmdline never overlap each other.
+static CLAIMED_RANGES: Mutex<Vec<(u64, u64), 16>> = Mutex::new(Vec::new());
 
-#[derive(Debug, Clone, Copy)]
-pub enum LinuxBootError {
-    ImageTooSmall,
-    BadMagic,
-    UnsupportedProtocol(u16),
-    TruncatedPayload,
+struct BiosLinuxMemoryBackend;
+
+fn overlaps_claimed(claimed: &[(u64, u64)], start: u64, end: u64) -> bool {
+    claimed.iter().any(|&(cs, ce)| start < ce && end > cs)
 }
 
-/// Boot a Linux x86_64 `bzImage` directly in 64-bit Long Mode.
-pub fn boot_bzimage(
-    cfg: &DirectLinuxConfig<'_>,
-    framebuffer: Option<FramebufferConfig>,
-) -> Result<!, LinuxBootError> {
-    let img = cfg.kernel;
-    if img.len() < 0x260 {
-        return Err(LinuxBootError::ImageTooSmall);
-    }
-    if img[0x202..0x206] != LINUX_HDR_MAGIC {
-        return Err(LinuxBootError::BadMagic);
-    }
-    let version = u16::from_le_bytes([img[0x206], img[0x207]]);
-    if version < 0x020C {
-        return Err(LinuxBootError::UnsupportedProtocol(version));
-    }
-
-    let setup_sects = match img[0x1F1] {
-        0 => 4usize,
-        n => n as usize,
-    };
-    let payload_off = (setup_sects + 1) * 512;
-    if payload_off >= img.len() {
-        return Err(LinuxBootError::TruncatedPayload);
-    }
-    let kernel_payload = &img[payload_off..];
-
-    let code32_start = u32::from_le_bytes([img[0x214], img[0x215], img[0x216], img[0x217]]) as u64;
-    let load_addr = if code32_start >= 0x10_0000 {
-        code32_start
-    } else {
-        DEFAULT_KERNEL_LOAD_ADDR
-    };
-
-    log::info!(
-        "Direct Linux boot: bzImage proto {:#06x}, loading {} bytes to {:#x}",
-        version,
-        kernel_payload.len(),
-        load_addr
-    );
-
-    // SAFETY: Identity-mapped low/extended RAM allocated for Linux zero-page,
-    // cmdline, kernel payload, and optional initrd.
-    unsafe {
-        // 1. Zero 4 KiB boot_params and copy setup header (0x1F1..0x290).
-        let bp = BOOT_PARAMS_ADDR as *mut u8;
-        core::ptr::write_bytes(bp, 0, 4096);
-        let hdr_end = img.len().min(0x290);
-        core::ptr::copy_nonoverlapping(img.as_ptr().add(0x1F1), bp.add(0x1F1), hdr_end - 0x1F1);
-
-        // 2. Copy protected-mode kernel payload.
-        core::ptr::copy_nonoverlapping(
-            kernel_payload.as_ptr(),
-            load_addr as *mut u8,
-            kernel_payload.len(),
-        );
-
-        // 3. Copy NUL-terminated command line.
-        let cmd_bytes = cfg.cmdline.as_bytes();
-        let cmd_len = cmd_bytes.len().min(2047);
-        core::ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), CMDLINE_ADDR as *mut u8, cmd_len);
-        core::ptr::write_volatile((CMDLINE_ADDR + cmd_len as u64) as *mut u8, 0);
-
-        // type_of_loader = 0xFF (undefined / custom bootloader)
-        *bp.add(0x210) = 0xFF;
-        // cmd_line_ptr (offset 0x228)
-        core::ptr::write_unaligned(bp.add(0x228) as *mut u32, CMDLINE_ADDR as u32);
-        // code32_start (offset 0x214)
-        core::ptr::write_unaligned(bp.add(0x214) as *mut u32, load_addr as u32);
-
-        // 4. Optional initrd.
-        if let Some(initrd) = cfg.initrd {
-            core::ptr::copy_nonoverlapping(
-                initrd.as_ptr(),
-                DEFAULT_INITRD_LOAD_ADDR as *mut u8,
-                initrd.len(),
-            );
-            // ramdisk_image (0x218) and ramdisk_size (0x21C)
-            core::ptr::write_unaligned(bp.add(0x218) as *mut u32, DEFAULT_INITRD_LOAD_ADDR as u32);
-            core::ptr::write_unaligned(bp.add(0x21C) as *mut u32, initrd.len() as u32);
+fn fits_e820_ram(start: u64, end: u64) -> bool {
+    let mut idx = 0usize;
+    loop {
+        let Some((entry, next)) = e820::get(idx) else {
+            return false;
+        };
+        if entry.kind.get() == e820::E820_RAM {
+            let e_start = entry.base.get();
+            let e_end = e_start.saturating_add(entry.length.get());
+            if start >= e_start && end <= e_end {
+                return true;
+            }
         }
+        if next == 0 {
+            return false;
+        }
+        idx = next;
+    }
+}
 
-        // 5. Populate E820 table in boot_params (count at 0x1E8, entries at 0x2D0).
-        let mut count = 0u8;
+impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
+    fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError> {
+        let mut regions: Vec<MemoryRegion, 64> = Vec::new();
         let mut idx = 0usize;
-        while count < 128 {
+        loop {
             let Some((entry, next)) = e820::get(idx) else {
                 break;
             };
-            let bytes = entry.as_bytes();
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                bp.add(0x2D0 + (count as usize) * 20),
-                20,
-            );
-            count += 1;
+            let region_type = match entry.kind.get() {
+                e820::E820_RAM => RegionType::Ram,
+                e820::E820_ACPI => RegionType::AcpiReclaimable,
+                e820::E820_NVS => RegionType::AcpiNvs,
+                _ => RegionType::Reserved,
+            };
+            let _ = regions.push(MemoryRegion {
+                base: entry.base.get(),
+                size: entry.length.get(),
+                region_type,
+            });
             if next == 0 {
                 break;
             }
             idx = next;
         }
-        *bp.add(0x1E8) = count;
+        params.set_memory_map(&regions);
+        Ok(params.num_e820_entries())
+    }
 
-        // 6. Populate screen_info (offset 0x000) if a linear framebuffer is present.
-        if let Some(fb) = framebuffer {
-            // orig_video_isVGA (0x0F) = 0x23 (VIDEO_TYPE_VLFB)
-            *bp.add(0x0F) = 0x23;
-            // lfb_width (0x12), lfb_height (0x14), lfb_depth (0x16)
-            core::ptr::write_unaligned(bp.add(0x12) as *mut u16, fb.width as u16);
-            core::ptr::write_unaligned(bp.add(0x14) as *mut u16, fb.height as u16);
-            core::ptr::write_unaligned(bp.add(0x16) as *mut u16, fb.bits_per_pixel as u16);
-            // lfb_base (0x18), lfb_size (0x1C in 64 KiB units), lfb_linelength (0x24)
-            core::ptr::write_unaligned(bp.add(0x18) as *mut u32, fb.physical_address as u32);
-            core::ptr::write_unaligned(
-                bp.add(0x1C) as *mut u32,
-                (fb.size() / 65536).max(1) as u32,
-            );
-            core::ptr::write_unaligned(bp.add(0x24) as *mut u16, fb.bytes_per_line() as u16);
-            // color masks: red_size (0x26), red_pos (0x27), green_size (0x28), green_pos (0x29),
-            // blue_size (0x2A), blue_pos (0x2B)
-            *bp.add(0x26) = fb.red_mask_size;
-            *bp.add(0x27) = fb.red_mask_pos;
-            *bp.add(0x28) = fb.green_mask_size;
-            *bp.add(0x29) = fb.green_mask_pos;
-            *bp.add(0x2A) = fb.blue_mask_size;
-            *bp.add(0x2B) = fb.blue_mask_pos;
-            // capabilities (0x36) = VIDEO_CAPABILITY_64BIT_BASE if >4G
-            if fb.physical_address > u32::MAX as u64 {
-                core::ptr::write_unaligned(bp.add(0x36) as *mut u32, 0x02);
-                core::ptr::write_unaligned(
-                    bp.add(0x3A) as *mut u32,
-                    (fb.physical_address >> 32) as u32,
-                );
+    fn claim_address(&self, address: u64, pages: u64) -> bool {
+        let Some(bytes) = pages.checked_mul(PAGE_SIZE) else {
+            return false;
+        };
+        let Some(end) = address.checked_add(bytes) else {
+            return false;
+        };
+        if !fits_e820_ram(address, end) {
+            return false;
+        }
+        let mut claimed = CLAIMED_RANGES.lock();
+        if overlaps_claimed(&claimed, address, end) {
+            return false;
+        }
+        claimed.push((address, end)).is_ok()
+    }
+
+    fn allocate_in_range(
+        &self,
+        pages: u64,
+        range: RangeInclusive<u64>,
+        alignment: u64,
+        placement: Placement,
+    ) -> Option<u64> {
+        let bytes = pages.checked_mul(PAGE_SIZE)?;
+        let align = alignment.max(PAGE_SIZE);
+        let mut claimed = CLAIMED_RANGES.lock();
+
+        let mut best: Option<u64> = None;
+        let mut idx = 0usize;
+        loop {
+            let Some((entry, next)) = e820::get(idx) else {
+                break;
+            };
+            if entry.kind.get() == e820::E820_RAM {
+                let r_start = entry.base.get().max(*range.start());
+                let r_end = entry
+                    .base
+                    .get()
+                    .saturating_add(entry.length.get())
+                    .min(range.end().saturating_add(1));
+
+                if r_end > r_start && r_end - r_start >= bytes {
+                    match placement {
+                        Placement::Lowest => {
+                            let mut cand = (r_start.checked_add(align - 1)?) & !(align - 1);
+                            while cand.checked_add(bytes).is_some_and(|e| e <= r_end) {
+                                if !overlaps_claimed(&claimed, cand, cand + bytes) {
+                                    if best.is_none_or(|b| cand < b) {
+                                        best = Some(cand);
+                                    }
+                                    break;
+                                }
+                                cand = cand.checked_add(align)?;
+                            }
+                        }
+                        Placement::Highest => {
+                            let mut cand = (r_end - bytes) & !(align - 1);
+                            while cand >= r_start {
+                                if !overlaps_claimed(&claimed, cand, cand + bytes) {
+                                    if best.is_none_or(|b| cand > b) {
+                                        best = Some(cand);
+                                    }
+                                    break;
+                                }
+                                match cand.checked_sub(align) {
+                                    Some(prev) => cand = prev,
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            if next == 0 {
+                break;
+            }
+            idx = next;
         }
 
-        // 7. Quiesce firmware DMA and jump to 64-bit Linux startup_64 (load_addr + 0x200).
-        crabefi_drivers::drivers::pci::shutdown_drivers();
-        crabefi_drivers::drivers::pci::disable_all_bus_mastering_for_handoff();
+        if let Some(addr) = best {
+            claimed.push((addr, addr + bytes)).ok()?;
+        }
+        best
+    }
 
-        let entry64 = load_addr + 0x200;
-        core::arch::asm!(
-            "cli",
-            "jmp {entry}",
-            entry = in(reg) entry64,
-            in("rsi") BOOT_PARAMS_ADDR,
-            options(noreturn)
-        );
+    fn free_pages(&self, address: u64, pages: u64) -> bool {
+        let end = address.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let mut claimed = CLAIMED_RANGES.lock();
+        if let Some(pos) = claimed.iter().position(|&(s, e)| s == address && e == end) {
+            claimed.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static BIOS_LINUX_MEMORY: BiosLinuxMemoryBackend = BiosLinuxMemoryBackend;
+
+/// Register `crabios`'s E820 memory backend with `crabefi-boot`.
+pub fn init() {
+    linux_boot::set_memory_backend(&BIOS_LINUX_MEMORY);
+}
+
+fn try_boot_on_fs(
+    fs: &mut dyn BootFilesystem,
+    acpi_rsdp: Option<u64>,
+    framebuffer: Option<&FramebufferConfig>,
+) {
+    // 1. Try Boot Loader Specification (BLS) entries first.
+    if let Ok(discovery) = bls::discover_entries(fs)
+        && !discovery.is_empty()
+    {
+        for entry in &discovery.entries {
+            let initrds: Vec<&str, { bls::MAX_INITRDS }> =
+                entry.initrds.iter().map(|s| s.as_str()).collect();
+            log::info!(
+                "Direct Linux boot (BLS): '{}' -> {}",
+                entry.title,
+                entry.linux
+            );
+            match linux_boot::load_linux_from_fs::<true>(
+                fs,
+                entry.linux.as_str(),
+                &initrds,
+                entry.options.as_str(),
+                acpi_rsdp,
+                framebuffer,
+                false,
+            ) {
+                Ok(mut loaded) => unsafe { loaded.boot_direct() },
+                Err(e) => log::warn!("BLS entry '{}' failed: {:?}", entry.title, e),
+            }
+        }
+    }
+
+    // 2. Try GRUB configuration (`grub.cfg`) entries next.
+    if let Ok(grub_cfg) = grub::parse_config(fs)
+        && !grub_cfg.is_empty()
+    {
+        for entry in &grub_cfg.entries {
+            if !entry.is_valid() {
+                continue;
+            }
+            let initrds: Vec<&str, { bls::MAX_INITRDS }> =
+                entry.initrds.iter().map(|s| s.as_str()).collect();
+            log::info!(
+                "Direct Linux boot (GRUB): '{}' -> {}",
+                entry.title,
+                entry.linux
+            );
+            match linux_boot::load_linux_from_fs::<true>(
+                fs,
+                entry.linux.as_str(),
+                &initrds,
+                entry.options.as_str(),
+                acpi_rsdp,
+                framebuffer,
+                false,
+            ) {
+                Ok(mut loaded) => unsafe { loaded.boot_direct() },
+                Err(e) => log::warn!("GRUB entry '{}' failed: {:?}", entry.title, e),
+            }
+        }
+    }
+}
+
+/// Scan all discovered storage devices for GPT partitions containing BLS or
+/// `grub.cfg` Linux entries and boot the first valid kernel directly.
+/// Returns normally if no direct-bootable Linux entry is found.
+pub fn try_discover_and_boot(acpi_rsdp: Option<u64>, framebuffer: Option<&FramebufferConfig>) {
+    let devices = storage::devices();
+    for dev in devices {
+        let Ok(Ok(partitions)) = storage::with_disk(dev.id, gpt::read_partitions_auto) else {
+            continue;
+        };
+        for part in &partitions {
+            let kind = FsKind::Fat.for_boot();
+            let _ = boot_fs::with_filesystem(dev.id, part, kind, |fs| {
+                try_boot_on_fs(fs, acpi_rsdp, framebuffer);
+            });
+        }
     }
 }

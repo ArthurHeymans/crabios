@@ -13,6 +13,7 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
+crabefi-boot = { path = "../CrabEFI-crabios/crabefi-boot" }
 crabefi-drivers = { path = "../CrabEFI-crabios/crabefi-drivers" }
 crabefi-memmap = { path = "../CrabEFI-crabios/crabefi-memmap" }
 crabefi-ui = { path = "../CrabEFI-crabios/crabefi-ui" }
