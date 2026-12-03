@@ -412,8 +412,14 @@ fn put_pixel(fb: &FramebufferConfig, x: u32, y: u32, pixel: u32) {
 /// Render an 8x16 cell onto the linear framebuffer using a minimal built-in 8x8
 /// font (scaled 2x vertically to 8x16).
 fn draw_fb_cell(fb: &FramebufferConfig, row: usize, col: usize, ch: u8, attr: u8) {
-    let fg_rgb = VGA_PALETTE[(attr & 0x0F) as usize];
-    let bg_rgb = VGA_PALETTE[((attr >> 4) & 0x07) as usize];
+    let fg_rgb = VGA_PALETTE
+        .get((attr & 0x0F) as usize)
+        .copied()
+        .unwrap_or((0xAA, 0xAA, 0xAA));
+    let bg_rgb = VGA_PALETTE
+        .get(((attr >> 4) & 0x07) as usize)
+        .copied()
+        .unwrap_or((0x00, 0x00, 0x00));
     let fg = fb.encode_pixel(fg_rgb.0, fg_rgb.1, fg_rgb.2);
     let bg = fb.encode_pixel(bg_rgb.0, bg_rgb.1, bg_rgb.2);
     let glyph = font8x8(ch);
@@ -451,7 +457,7 @@ fn font8x8(ch: u8) -> [u8; 8] {
                 [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
                 [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00],
             ];
-            DIGITS[(ch - b'0') as usize]
+            DIGITS.get((ch - b'0') as usize).copied().unwrap_or([0; 8])
         }
         b'A'..=b'Z' | b'a'..=b'z' => {
             let idx = (ch.to_ascii_uppercase() - b'A') as usize;
@@ -483,7 +489,7 @@ fn font8x8(ch: u8) -> [u8; 8] {
                 [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x00], // Y
                 [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00], // Z
             ];
-            LETTERS[idx]
+            LETTERS.get(idx).copied().unwrap_or([0; 8])
         }
         _ => [0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00],
     }

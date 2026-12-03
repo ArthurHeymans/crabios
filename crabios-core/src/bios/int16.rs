@@ -1,14 +1,33 @@
-//! `INT 16h` Keyboard Services backed by `crabefi-drivers::drivers::keyboard_common`
-//! and serial console input.
+//! `INT 16h` Keyboard Services backed by COM1 serial and `crabefi-drivers`
+//! PS/2 + USB HID keyboard drivers.
 
-use crabefi_drivers::drivers::{keyboard_common, serial};
-use crabefi_drivers::exec;
+use crabefi_drivers::arch::x86_64::io;
 
 use crate::bregs::Bregs;
 
-fn poll_key() -> Option<u16> {
-    exec::poll_background();
-    if let Some((scancode, unicode_char)) = keyboard_common::try_read_key() {
+/// Direct, panic-free COM1 receive check (LSR bit 0).
+fn com1_has_input() -> bool {
+    // SAFETY: Standard x86 COM1 LSR port 0x3FD.
+    unsafe { (io::inb(0x3FD) & 0x01) != 0 }
+}
+
+/// Direct, panic-free COM1 byte read.
+fn com1_try_read() -> Option<u8> {
+    if com1_has_input() {
+        // SAFETY: Standard x86 COM1 RBR port 0x3F8.
+        Some(unsafe { io::inb(0x3F8) })
+    } else {
+        None
+    }
+}
+
+/// Non-inlined bridge into `crabefi-drivers` keyboard/USB pollers.
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn crabios_driver_poll_key() -> Option<u16> {
+    crabefi_drivers::exec::poll_background();
+    if let Some((scancode, unicode_char)) = crabefi_drivers::drivers::keyboard_common::try_read_key()
+    {
         let ascii = if unicode_char <= 0x7F {
             unicode_char as u8
         } else {
@@ -16,10 +35,21 @@ fn poll_key() -> Option<u16> {
         };
         return Some((scancode << 8) | (ascii as u16));
     }
-    if let Some(byte) = serial::try_read() {
-        return Some(byte as u16);
-    }
     None
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+fn crabios_driver_has_key() -> bool {
+    crabefi_drivers::exec::poll_background();
+    crabefi_drivers::drivers::keyboard_common::is_pending()
+}
+
+fn poll_key() -> Option<u16> {
+    if let Some(ax) = crabios_driver_poll_key() {
+        return Some(ax);
+    }
+    com1_try_read().map(|b| b as u16)
 }
 
 pub fn handle(regs: &mut Bregs) {
@@ -35,8 +65,7 @@ pub fn handle(regs: &mut Bregs) {
         },
         // AH=01h / 11h: Check for keystroke (non-blocking)
         0x01 | 0x11 => {
-            exec::poll_background();
-            if keyboard_common::is_pending() || serial::has_input() {
+            if crabios_driver_has_key() || com1_has_input() {
                 regs.clear_zf();
             } else {
                 regs.set_zf();

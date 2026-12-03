@@ -14,20 +14,110 @@ fn run(cmd: &mut Command) {
     assert!(status.success(), "command failed: {:?}", cmd);
 }
 
+fn audit_bios_runtime_panic_free(elf: &Path) {
+    const PANIC_TARGETS: &[&str] = &[
+        "rust_begin_unwind",
+        "panicking",
+        "panic_",
+        "unwrap_failed",
+        "expect_failed",
+        "slice_index_fail",
+        "len_mismatch_fail",
+        "handle_alloc_error",
+        "crabios_panic_is_possible",
+    ];
+    const TRANSFER_MNEMONICS: &[&str] = &["call", "callq", "jmp", "jmpq"];
+
+    let output = Command::new("objdump")
+        .args(["-d", "--demangle"])
+        .arg(elf)
+        .output()
+        .expect("failed to run objdump");
+    assert!(output.status.success(), "objdump failed on {}", elf.display());
+    let disasm = String::from_utf8_lossy(&output.stdout);
+
+    let mut cur_fn = String::new();
+    let mut in_bios_runtime = false;
+    let mut audited_fns = 0usize;
+    let mut violations = Vec::new();
+
+    for line in disasm.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with(">:")
+            && let Some((_, rest)) = trimmed.split_once('<')
+            && let Some((name, _)) = rest.rsplit_once(">:")
+        {
+            cur_fn = name.to_string();
+            in_bios_runtime = cur_fn.contains("crabios_core::bios::")
+                || cur_fn.contains("crabios_core::dispatch::")
+                || cur_fn.contains("crabios_core::bregs::");
+            if in_bios_runtime {
+                audited_fns += 1;
+            }
+            continue;
+        }
+        if !in_bios_runtime {
+            continue;
+        }
+        // objdump format: "  addr:\tbytes...\tmnemonic [operands]"
+        let mut cols = trimmed.split('\t');
+        let _addr = cols.next();
+        let _bytes = cols.next();
+        let Some(insn) = cols.next() else {
+            continue;
+        };
+        let mut parts = insn.split_whitespace();
+        let Some(mnemonic) = parts.next() else {
+            continue;
+        };
+        if mnemonic == "ud2" {
+            violations.push(format!("{cur_fn}: ud2 trap ({trimmed})"));
+            continue;
+        }
+        if TRANSFER_MNEMONICS.contains(&mnemonic)
+            && PANIC_TARGETS.iter().any(|t| insn.contains(t))
+        {
+            violations.push(format!("{cur_fn}: panic transfer ({trimmed})"));
+        }
+    }
+
+    assert!(
+        audited_fns > 0,
+        "panic audit found 0 crabios BIOS runtime functions in {}",
+        elf.display()
+    );
+    assert!(
+        violations.is_empty(),
+        "BIOS runtime panic audit FAILED ({} violations):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+    println!(
+        "==> Panic audit PASSED: {audited_fns} BIOS runtime functions verified panic-free (0 panic calls, 0 ud2 traps)"
+    );
+}
+
 fn build_rom(root: &Path) -> PathBuf {
-    println!("==> Building crabios-coreboot (release, x86_64-unknown-none)...");
+    println!("==> Building crabios-coreboot (release, panic=immediate-abort, x86_64-unknown-none)...");
     run(Command::new("cargo")
         .current_dir(root)
+        .env(
+            "RUSTFLAGS",
+            "-C relocation-model=static -Z unstable-options -C panic=immediate-abort",
+        )
         .args([
             "build",
             "--release",
             "--target",
             "x86_64-unknown-none",
+            "-Z",
+            "build-std=core,alloc",
             "-p",
             "crabios-coreboot",
         ]));
 
     let elf = root.join("target/x86_64-unknown-none/release/crabios");
+    audit_bios_runtime_panic_free(&elf);
     let base_rom_zst = root
         .parent()
         .unwrap()

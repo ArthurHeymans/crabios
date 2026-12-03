@@ -41,6 +41,26 @@ fn region_kind(ty: RegionType) -> u32 {
     }
 }
 
+/// Panic-free in-place insertion sort for E820 entries (max 64 entries).
+fn sort_entries(entries: &mut [E820Entry]) {
+    let mut i = 1;
+    while i < entries.len() {
+        let mut j = i;
+        while j > 0 {
+            let (Some(prev), Some(curr)) = (entries.get(j - 1).copied(), entries.get(j).copied())
+            else {
+                break;
+            };
+            if prev.base.get() <= curr.base.get() {
+                break;
+            }
+            entries.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
 /// Carve a reserved range `[res_start, res_end)` out of any `E820_RAM` entries
 /// and append a `E820_RESERVED` entry for it.
 fn reserve_range(entries: &mut Vec<E820Entry, 64>, res_start: u64, res_end: u64) {
@@ -63,7 +83,7 @@ fn reserve_range(entries: &mut Vec<E820Entry, 64>, res_start: u64, res_end: u64)
         }
     }
     let _ = updated.push(E820Entry::new(res_start, res_end - res_start, E820_RESERVED));
-    updated.sort_unstable_by_key(|e| e.base.get());
+    sort_entries(&mut updated);
     *entries = updated;
 }
 
@@ -85,7 +105,7 @@ pub fn init(
             region_kind(region.region_type),
         ));
     }
-    entries.sort_unstable_by_key(|e| e.base.get());
+    sort_entries(&mut entries);
 
     // Reserve BIOS scratch (0x9E000) + EBDA (0x9FC00..0xA0000) + legacy hole (0xA0000..0x100000).
     reserve_range(&mut entries, 0x0009_E000, 0x0010_0000);

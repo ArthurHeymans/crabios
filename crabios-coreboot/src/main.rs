@@ -116,8 +116,17 @@ pub extern "C" fn rust_main(coreboot_table_hint: u64) -> ! {
     crabios_core::init_platform(config)
 }
 
+/// Stable panic sink audited by `xtask` (same pattern as `crabefi-runtime-image`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+fn crabios_panic_is_possible() {
+    core::hint::black_box(());
+}
+
 #[panic_handler]
+#[inline(never)]
 fn panic(info: &PanicInfo<'_>) -> ! {
+    crabios_panic_is_possible();
     let mut out = SerialWriter;
     let _ = writeln!(out, "\n[crabios PANIC] {}", info);
     loop {

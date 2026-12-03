@@ -4,12 +4,26 @@
 //! - VESA VBE 2.0 (`AX=4F00h/4F01h/4F02h/4F03h`)
 //! - Serial console mirror (`COM1`)
 
-use crabefi_drivers::drivers::serial;
+use crabefi_drivers::arch::x86_64::io;
 use zerocopy::IntoBytes;
 use zerocopy::little_endian::{U16, U32};
 
 use crate::bios::display::{self, VBE_LFB_MODE, VbeInfoHeader};
 use crate::bregs::Bregs;
+
+/// Direct, panic-free COM1 (0x3F8) byte write for INT 10h serial mirroring.
+fn com1_write_byte(ch: u8) {
+    // SAFETY: Standard x86 COM1 UART I/O ports (0x3F8 data, 0x3FD LSR).
+    unsafe {
+        for _ in 0..100_000u32 {
+            if (io::inb(0x3FD) & 0x20) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        io::outb(0x3F8, ch);
+    }
+}
 
 pub fn handle(regs: &mut Bregs) {
     // Handle VESA VBE (`AH=4Fh`) first.
@@ -63,7 +77,7 @@ pub fn handle(regs: &mut Bregs) {
         0x0E => {
             let ch = regs.al();
             display::teletype(ch);
-            serial::write_byte(ch);
+            com1_write_byte(ch);
             regs.clear_cf();
         }
         // AH=0Fh: Get current video mode
@@ -82,7 +96,7 @@ pub fn handle(regs: &mut Bregs) {
             let slice = unsafe { core::slice::from_raw_parts(src_phys as *const u8, len) };
             for &ch in slice {
                 display::teletype(ch);
-                serial::write_byte(ch);
+                com1_write_byte(ch);
             }
             regs.clear_cf();
         }
