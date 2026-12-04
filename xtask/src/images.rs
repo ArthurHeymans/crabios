@@ -13,11 +13,16 @@ const MAGIC_LBA: usize = 64;
 const STAGE2_MAX: usize = 59 * SECTOR;
 
 /// Assemble a 16-bit test program linked at `base` into a flat binary.
-fn assemble16(src: &Path, base: u32, out_dir: &Path, name: &str) -> Vec<u8> {
+fn assemble16(src: &Path, base: u32, out_dir: &Path, name: &str, defines: &[&str]) -> Vec<u8> {
     let obj = out_dir.join(format!("{name}.o"));
     let elf = out_dir.join(format!("{name}.elf"));
     let bin = out_dir.join(format!("{name}.bin"));
-    run(Command::new("as").args(["--32", "-o"]).arg(&obj).arg(src));
+    let mut as_cmd = Command::new("as");
+    as_cmd.args(["--32", "-o"]).arg(&obj);
+    for define in defines {
+        as_cmd.args(["--defsym", define]);
+    }
+    run(as_cmd.arg(src));
     run(Command::new("ld")
         .args(["-m", "elf_i386", "-Ttext", &format!("{base:#x}"), "-o"])
         .arg(&elf)
@@ -36,6 +41,7 @@ pub fn bios_test_programs(root: &Path, out_dir: &Path) -> (Vec<u8>, Vec<u8>) {
         0x7C00,
         out_dir,
         "mbr_test",
+        &[],
     );
     assert_eq!(mbr.len(), SECTOR, "MBR must be exactly 512 bytes");
     let stage2 = assemble16(
@@ -43,6 +49,7 @@ pub fn bios_test_programs(root: &Path, out_dir: &Path) -> (Vec<u8>, Vec<u8>) {
         0x0600,
         out_dir,
         "bios_test",
+        &[],
     );
     assert!(
         stage2.len() <= STAGE2_MAX,

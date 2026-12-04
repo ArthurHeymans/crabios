@@ -48,14 +48,14 @@ pub fn ahci(path: &Path) -> Vec<String> {
     ]
 }
 
-pub fn usb(path: &Path) -> Vec<String> {
+pub fn usb(path: &Path, controller: &str) -> Vec<String> {
     vec![
         "-device".into(),
-        "qemu-xhci,id=xhci".into(),
+        format!("{controller},id=usbhost"),
         "-drive".into(),
         format!("file={},if=none,id=usb0,format=raw", path.display()),
         "-device".into(),
-        "usb-storage,bus=xhci.0,drive=usb0".into(),
+        "usb-storage,bus=usbhost.0,drive=usb0".into(),
     ]
 }
 
@@ -82,7 +82,10 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
     let read_log = || fs::read_to_string(&log_path).unwrap_or_default();
     let outcome = loop {
         let log = read_log();
-        if let Some(m) = FAIL_MARKERS.iter().find(|m| log.contains(*m)) {
+        if let Some(m) = FAIL_MARKERS
+            .iter()
+            .find(|&&m| log.contains(m) && !s.expect.iter().any(|expected| expected.starts_with(m)))
+        {
             break Err(format!("failure marker {m:?}"));
         }
         if log.contains(s.done) {

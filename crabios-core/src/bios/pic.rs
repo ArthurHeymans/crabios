@@ -8,7 +8,7 @@
 
 use core::arch::asm;
 
-use crabefi_drivers::arch::x86_64::io;
+use crabefi_drivers::arch::x86::io;
 
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -58,7 +58,7 @@ const SPIV_ENABLE: u32 = 1 << 8;
 
 fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: reading an architectural MSR present on every x86-64 CPU.
+    // SAFETY: callers check for local APIC/MSR support on 32-bit CPUs.
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
     ((hi as u64) << 32) | lo as u64
 }
@@ -72,8 +72,17 @@ fn wrmsr(msr: u32, val: u64) {
 
 /// Route the 8259 output to the CPU (local APIC LINT0 = ExtINT, LINT1 =
 /// NMI), as real-mode software expects. Firmware such as coreboot may leave
-/// LINT0 masked.
+/// LINT0 masked. The real-mode shim gates chipset NMI via CMOS port 0x70
+/// across mode switches.
 fn enable_virtual_wire() {
+    #[cfg(target_arch = "x86")]
+    {
+        let features = core::arch::x86::__cpuid(1).edx;
+        let apic_and_msr = (1 << 9) | (1 << 5);
+        if features & apic_and_msr != apic_and_msr {
+            return;
+        }
+    }
     let base = rdmsr(IA32_APIC_BASE);
     if base & APIC_GLOBAL_ENABLE == 0 {
         return; // APIC disabled: the 8259 drives INTR directly.
@@ -85,6 +94,10 @@ fn enable_virtual_wire() {
         return;
     }
     let mmio = base & 0x000F_FFFF_FFFF_F000;
+    if !crate::phys_range_fits(mmio, 0x1000) {
+        log::warn!("Local APIC is outside the addressable range");
+        return;
+    }
     // SAFETY: the xAPIC register page is identity-mapped MMIO.
     unsafe {
         let reg = |off: u64| (mmio + off) as *mut u32;

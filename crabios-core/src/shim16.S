@@ -4,35 +4,49 @@
  * - INT 08h (timer), INT 11h and INT 12h run directly in real mode.
  * - Hardware IRQ vectors without a BIOS service acknowledge the 8259 PIC.
  * - All other BIOS services (INT 09h, 10h, 13h, 15h, 16h, 19h, 1Ah) push a
- *   `Bregs` frame onto the *caller's* stack, switch to 64-bit long mode,
- *   call Rust `crabios_dispatch(&mut Bregs)` and return to real mode. The
+ *   `Bregs` frame onto the *caller's* stack, switch to protected/long mode,
+ *   call the Rust dispatcher and return to real mode. The
  *   frame lives on the caller's stack, so nested calls (e.g. from a hooked
  *   INT 1Ch while a blocking call yields) each get their own frame. The single
- *   64-bit dispatch stack is never re-entered because interrupts stay disabled
+ *   Rust dispatch stack is never re-entered because interrupts stay disabled
  *   for the whole time the CPU is outside real mode.
  * - A handler may set `Bregs.resume`; the shim then returns to real mode,
  *   briefly enables interrupts (so the timer and other IRQs are serviced),
  *   and re-dispatches the call with the same frame. Blocking services such as
  *   INT 16h AH=00h use this instead of spinning with interrupts disabled.
  * - The caller's fast-A20 state is saved on entry and restored on exit.
- * - `boot_16_entry` transitions from 64-bit Rust to real mode and jumps to
+ * - `boot_16_entry` transitions from Rust to real mode and jumps to
  *   0x0000:0x7C00 with DL = boot drive.
  */
 
-.equ FSEG_BASE,   0xF0000
-.equ PIC1_CMD,    0x20
-.equ PIC2_CMD,    0xA0
-.equ PIC_EOI,     0x20
-.equ PIC_READ_ISR, 0x0B
+.equ FSEG_BASE,        0xF0000
+.equ CMOS_INDEX,       0x70
+.equ CMOS_DATA,        0x71
+/* Read-only RTC Status Register D (no side effects on port 0x71 read,
+ * unlike Status Register C which would clear pending RTC interrupt flags). */
+.equ CMOS_SAFE_REG,    0x0D
+.equ PIC1_CMD,         0x20
+.equ PIC2_CMD,         0xA0
+.equ PIC_EOI,          0x20
+.equ PIC_READ_ISR,     0x0B
 
 /* Bregs offsets (must match `crabios-core/src/bregs.rs`) */
-.equ BR_A20,      0x00
-.equ BR_RESUME,   0x02
+.equ BR_A20,           0x00
+.equ BR_RESUME,        0x02
+.equ BR_SIZE,          0x30
+
+/* Staging slot reserved at `hdr_stack_top - STAGE_SIZE` inside crabios's own
+ * E820-reserved `.bss` dispatch stack (16-byte aligned, immune to DOS moving
+ * the EBDA and protected from INT 13h buffer overlap). */
+.equ STAGE_SIZE,       0x40
+.equ STAGE_NMI_SAVED,  BR_SIZE
+.equ STAGE_DISPATCHING, (BR_SIZE + 1)
 
 .section .shim16.header, "ax"
 .code16
 
-/* Header at 0xF000:0x0000 (patched by crabios-core at install time) */
+/* Header at 0xF000:0x0000 (patched by crabios-core at install time).
+ * The 32-bit build uses the low dword of the pointer slots and omits CR3. */
 shim_header:
 hdr_cr3:          .quad 0               /* +0x00: 64-bit PML4 physical addr (<4G) */
 hdr_dispatch_fn:  .quad 0               /* +0x08: extern "C" fn(&mut Bregs) */
@@ -171,7 +185,7 @@ INT_STUB entry_int19, 0x19
 INT_STUB entry_int1a, 0x1A
 
 /* =========================================================================
- * Common 16-bit -> 64-bit -> 16-bit trampoline
+ * Common 16-bit -> Rust -> 16-bit trampoline
  *
  * Stack on entry: vector, IP, CS, FLAGS. After the pushes below SS:SP points
  * at a complete `Bregs`.
@@ -215,19 +229,50 @@ common_int:
 2:
     pushw %ax                           /* Bregs.a20 */
 
+/* Keep the chipset NMI gated until the destination IDT and stack are valid.
+ * BL keeps only the previous NMI-disable bit (bit 7) on platforms with port
+ * 0x70 readback; a write-only port (0xFF) defaults to NMI enabled (0).
+ * Always select CMOS_SAFE_REG (0x0D) and pair every write to CMOS_INDEX (0x70)
+ * with a dummy read of CMOS_DATA (0x71) so the RTC is never left pending and
+ * Status Register C (0x0C) is never cleared. */
+.macro MASK_NMI
+    inb $CMOS_INDEX, %al
+    cmpb $0xFF, %al
+    jne 1f
+    xorb %al, %al
+1:
+    andb $0x80, %al
+    movb %al, %bl
+    movb $(0x80 | CMOS_SAFE_REG), %al
+    outb %al, $CMOS_INDEX
+    inb $CMOS_DATA, %al
+.endm
+
+.macro RESTORE_NMI
+    movb %bl, %al
+    andb $0x80, %al
+    orb $CMOS_SAFE_REG, %al
+    outb %al, $CMOS_INDEX
+    inb $CMOS_DATA, %al
+.endm
+
 redispatch:
     cld
 
-    /* ESI = linear address of Bregs, EBP = caller SS:SP (both survive the
-     * mode switches; EBP is callee-saved in the 64-bit ABI). */
-    movw %ss, %ax
-    movzwl %ax, %esi
-    shll $4, %esi
-    movzwl %sp, %eax
-    addl %eax, %esi
-    movw %ss, %bp
-    shll $16, %ebp
-    movw %sp, %bp
+    /* Preserve full ESP in EBP, caller SS in high half of EBX, caller A20-off
+     * flag in bit 8 of EBX (BH bit 0), and NMI-disable bit in BL. Both EBP
+     * and EBX are callee-saved in both Rust ABIs. */
+    movl %esp, %ebp
+    movw %ss, %bx
+    shll $16, %ebx
+    /* Read low byte of BR_A20 before changing A20 (1-byte access never faults
+     * even if SP == 0xFFFF). */
+    movw %sp, %si
+    cmpb $0, %ss:(%si)
+    jne 1f
+    orb $0x01, %bh
+1:
+    MASK_NMI
 
     /* Enable A20 via port 0x92 (never set bit 0, which resets the CPU) */
     inb $0x92, %al
@@ -251,6 +296,34 @@ pm32_entry:
     movw %ax, %gs
     movw %ax, %ss
 
+    /* Stage Bregs into reserved space at the top of the dispatch stack
+     * (hdr_stack_top - STAGE_SIZE). Real-mode stack offsets wrap at 64 KiB,
+     * and if the caller had A20 disabled its pushes aliased bit 20 to 0. */
+    movl (FSEG_BASE + hdr_stack_top), %edi
+    subl $STAGE_SIZE, %edi
+    movl %ebx, %esi
+    shrl $16, %esi
+    shll $4, %esi                       /* ESI = caller SS << 4 */
+    movzwl %bp, %edx                    /* EDX = caller SP (16-bit) */
+    xorl %ecx, %ecx
+1:
+    leal (%edx, %ecx), %eax
+    movzwl %ax, %eax                    /* 16-bit offset wrap */
+    addl %esi, %eax
+    testb $0x01, %bh
+    jz 2f
+    andl $~0x00100000, %eax             /* caller had A20 disabled */
+2:
+    movb (%eax), %al
+    movb %al, (%edi, %ecx)
+    incl %ecx
+    cmpl $BR_SIZE, %ecx
+    jl 1b
+
+    movb %bl, STAGE_NMI_SAVED(%edi)
+    movb $1, STAGE_DISPATCHING(%edi)
+
+.if RUST64
     /* Enable PAE */
     movl %cr4, %eax
     orl $0x20, %eax
@@ -285,18 +358,15 @@ lm64_entry:
     /* 64-bit IDT so CPU exceptions are reported instead of triple-faulting */
     lidt (FSEG_BASE + hdr_idtr)
 
-    /* Switch to the 64-bit dispatch stack */
+    /* Switch to the 64-bit dispatch stack (below the 64-byte staging slot) */
     movq (FSEG_BASE + hdr_stack_top), %rsp
-    andq $-16, %rsp
-
-    movl %esi, %ebx                     /* RBX = &Bregs (callee-saved) */
-    movl %ebp, %ebp                     /* zero-extend caller SS:SP */
-    movl %ebx, %edi                     /* arg0 = &mut Bregs */
+    subq $STAGE_SIZE, %rsp
+    movq %rsp, %rdi                     /* arg0 = &mut Bregs */
     movq (FSEG_BASE + hdr_dispatch_fn), %rax
     callq *%rax
+    cli
 
     /* Return from 64-bit to 32-bit compatibility mode */
-    cli
     pushq $0x08
     pushq $(FSEG_BASE + compat32_exit)
     lretq
@@ -313,6 +383,44 @@ compat32_exit:
     rdmsr
     andl $0xFFFFFEFF, %eax
     wrmsr
+
+.else
+    /* Flat 32-bit protected mode, no paging. ESP is 16-byte aligned
+     * immediately before the cdecl call. */
+    movl %edi, %esp
+    lidt (FSEG_BASE + hdr_idtr)
+    subl $12, %esp
+    pushl %edi                          /* arg0 = &mut Bregs */
+    call *(FSEG_BASE + hdr_dispatch_fn)
+    cli
+.endif
+
+    /* Copy updated Bregs back to the caller's real-mode stack (honoring
+     * 16-bit wrapping and the caller's original A20 state), then clear the
+     * active-dispatch flag before leaving protected mode. */
+    movl (FSEG_BASE + hdr_stack_top), %edi
+    subl $STAGE_SIZE, %edi
+    movl %ebx, %esi
+    shrl $16, %esi
+    shll $4, %esi
+    movzwl %bp, %edx
+    xorl %ecx, %ecx
+1:
+    leal (%edx, %ecx), %eax
+    movzwl %ax, %eax
+    addl %esi, %eax
+    testb $0x01, %bh
+    jz 2f
+    andl $~0x00100000, %eax
+2:
+    movb (%edi, %ecx), %dl
+    movb %dl, (%eax)
+    movzwl %bp, %edx
+    incl %ecx
+    cmpl $BR_SIZE, %ecx
+    jl 1b
+
+    movb $0, STAGE_DISPATCHING(%edi)
 
     /* Load 16-bit protected-mode data segments (64 KiB limit) */
     movw $0x28, %ax
@@ -336,24 +444,24 @@ pm16_exit:
 rm16_exit:
     lidtl %cs:rmode_idt_ptr
 
-    /* Back onto the caller's stack: SS:SP -> Bregs */
-    movl %ebp, %eax
+    /* Restore caller's full SS:ESP and NMI state. */
+    movl %ebx, %eax
     shrl $16, %eax
     movw %ax, %ss
-    movw %bp, %sp
-    movw %sp, %bp
+    movl %ebp, %esp
+    RESTORE_NMI
 
-    cmpw $0, BR_RESUME(%bp)
-    jne yield
-
-    /* Restore the caller's A20 state: the entry path enabled fast A20, so
-     * only a caller that had A20 disabled needs it cleared again. */
-    cmpw $0, BR_A20(%bp)
+    /* Restore A20 to Bregs.a20 (the caller's entry state, or the new state
+     * requested by INT 15h AX=2400/2401) before yielding or returning. */
+    movw %sp, %si
+    cmpb $0, %ss:BR_A20(%si)
     jne 1f
     inb $0x92, %al
     andb $0xFC, %al
     outb %al, $0x92
 1:
+    cmpb $0, %ss:BR_RESUME(%si)
+    jne yield
 
     addw $4, %sp                        /* a20, resume */
     popl %eax
@@ -372,7 +480,8 @@ rm16_exit:
 
 yield:
     /* Service pending real-mode interrupts, then call the handler again. */
-    movw $0, BR_RESUME(%bp)
+    movw %sp, %si
+    movb $0, %ss:BR_RESUME(%si)
     sti
     nop
     nop
@@ -380,13 +489,24 @@ yield:
     jmp redispatch
 
 /* =========================================================================
- * 64-bit Rust -> 16-bit real mode boot handoff (0x0000:0x7C00)
+ * Rust -> 16-bit real mode boot handoff (0x0000:0x7C00)
  * Called as: extern "C" fn(boot_drive: u8) -> !
  * ========================================================================= */
+.if RUST64
 .code64
 boot_16_entry:
     cli
     movzbl %dil, %edi                   /* boot drive survives the mode switches */
+    MASK_NMI
+    /* INT 19h may abandon an active dispatch instead of returning through
+     * rm16_exit. Restore that caller's NMI state, not the current gate. */
+    movq (FSEG_BASE + hdr_stack_top), %rax
+    subq $STAGE_SIZE, %rax
+    cmpb $0, STAGE_DISPATCHING(%rax)
+    je 1f
+    movb STAGE_NMI_SAVED(%rax), %bl
+    movb $0, STAGE_DISPATCHING(%rax)
+1:
 
     lgdt (FSEG_BASE + shim_gdt_ptr64)
 
@@ -405,6 +525,21 @@ boot_compat32:
     rdmsr
     andl $0xFFFFFEFF, %eax
     wrmsr
+.else
+.code32
+boot_16_entry:
+    cli
+    movzbl 4(%esp), %edi
+    MASK_NMI
+    movl (FSEG_BASE + hdr_stack_top), %eax
+    subl $STAGE_SIZE, %eax
+    cmpb $0, STAGE_DISPATCHING(%eax)
+    je 1f
+    movb STAGE_NMI_SAVED(%eax), %bl
+    movb $0, STAGE_DISPATCHING(%eax)
+1:
+    lgdt (FSEG_BASE + shim_gdt_ptr32)
+.endif
 
     movw $0x28, %ax
     movw %ax, %ds
@@ -433,7 +568,9 @@ boot_rm16:
     movw %ax, %fs
     movw %ax, %gs
     movw %ax, %ss
-    movw $0x7C00, %sp
+    movl $0x7C00, %esp
+    RESTORE_NMI
+    xorb %al, %al
     xorw %bx, %bx
     xorw %cx, %cx
     xorw %si, %si
@@ -446,8 +583,8 @@ boot_rm16:
 /* =========================================================================
  * GDT and real-mode IDT descriptors
  *
- * The 64-bit Rust code uses the same layout (`crabios_core::cpu`), so the
- * IDT gates' code selector (0x18) is valid in both GDT copies.
+ * The Rust GDT uses the same selectors: 0x08 for protected-mode IDT gates,
+ * 0x18 for long-mode gates, and 0x10 for flat data.
  * ========================================================================= */
 .align 8
 shim_gdt:
@@ -463,9 +600,11 @@ shim_gdt_ptr32:
     .word shim_gdt_end - shim_gdt - 1
     .long FSEG_BASE + shim_gdt
 
+.if RUST64
 shim_gdt_ptr64:
     .word shim_gdt_end - shim_gdt - 1
     .quad FSEG_BASE + shim_gdt
+.endif
 
 rmode_idt_ptr:
     .word 0x03FF

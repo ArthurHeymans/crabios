@@ -23,6 +23,18 @@ _start:
     cld
     movb %dl, boot_drive
 
+    /* A software INT 19h abandons an active dispatch and boots the MBR
+     * again. The cookie lives outside either stage's loaded image. */
+    movw $name_reboot, %si
+    cmpl $0x51424F54, 0x9000
+    je 1f
+    movl $0x51424F54, 0x9000
+    int $0x19
+    jmp fail
+1:
+    movl $0, 0x9000
+    call pass
+
     movw $msg_start, %si
     call print_str
 
@@ -68,8 +80,32 @@ test_mode:
     movw $0x0013, %ax                       /* 320x200 graphics: refused */
     int $0x10
     movb $0x0F, %ah
+    decw %sp                               /* caller stack need not be aligned */
     int $0x10
+    incw %sp
     cmpb $0x03, %al
+    jne fail
+    call pass
+
+/* ---- Full ESP and wrapped IP:CS:FLAGS across a BIOS call -------------- */
+test_stack:
+    movw $name_stack, %si
+    cli
+    movw $0x2000, %ax
+    movw %ax, %ss
+    movl $0x12340006, %esp
+    clc
+    movw $0xFE00, %ax                      /* unsupported INT 15h sets CF */
+    int $0x15                              /* CPU frame at SS:0000, Bregs wraps */
+    setc %al
+    movl %esp, %edx
+    movw $0x9000, %cx
+    movw %cx, %ss
+    movl $0xF000, %esp
+    sti
+    cmpl $0x12340006, %edx
+    jne fail
+    cmpb $1, %al
     jne fail
     call pass
 
@@ -164,6 +200,12 @@ test_e820:
     cmpl prev_end, %eax
     jb fail
 2:
+    cmpl $1, e820_buf + 16                /* usable RAM starting at/above 4 GiB */
+    jne 3f
+    cmpl $0, e820_buf + 4
+    je 3f
+    movb $1, has_high_ram
+3:
     movl e820_buf, %eax
     addl e820_buf + 8, %eax
     movl %eax, prev_end
@@ -175,6 +217,10 @@ test_e820:
     jnz 1b
     cmpw $3, e820_count
     jb fail
+    call pass
+    cmpb $0, has_high_ram
+    je test_e801
+    movw $name_high_ram, %si
     call pass
 
 /* ---- E801: memory above 16 MiB reported ------------------------------- */
@@ -371,6 +417,38 @@ test_bounds:
     popw %si
     jnc fail
     cmpw $0, dap_bad + 2
+    jne fail
+    call pass
+
+/* On the non-long-mode test CPU, a flat EDD buffer above 4 GiB must be
+ * rejected rather than being truncated to the low address (0x8600). */
+    movl $0x80000000, %eax
+    cpuid
+    cmpl $0x80000001, %eax
+    jb 1f
+    movl $0x80000001, %eax
+    cpuid
+    testl $(1 << 29), %edx
+    jnz test_write
+1:
+    movw $0xA55A, 0x8600
+    .macro reject_flat32 command, dap
+        movw $\dap, %si
+        movw $1, \dap + 2
+        movb boot_drive, %dl
+        movw $\command, %ax
+        int $0x13
+        movw $name_flat32, %si
+        jnc fail
+        cmpb $1, %ah
+        jne fail
+        cmpw $0, \dap + 2
+        jne fail
+    .endm
+    reject_flat32 0x4200, dap_high
+    reject_flat32 0x4300, dap_high
+    reject_flat32 0x4200, dap_cross
+    cmpw $0xA55A, 0x8600
     jne fail
     call pass
 
@@ -588,6 +666,7 @@ tick0:       .word 0
 hook_ticks:  .word 0
 old_1c:      .word 0, 0
 stress_left: .word 0
+has_high_ram: .byte 0
 e820_count:  .word 0
 .align 4
 prev_end:   .long 0, 0
@@ -599,11 +678,15 @@ dap_magic:    .byte 16, 0; .word 1, 0x8200, 0x0000; .quad 64
 dap_write:    .byte 16, 0; .word 1, 0x8400, 0x0000; .quad 65
 dap_readback: .byte 16, 0; .word 1, 0x8600, 0x0000; .quad 65
 dap_bad:      .byte 16, 0; .word 1, 0x8600, 0x0000; .quad 0xFFFFFFFFFFFFFF00
+dap_high:     .byte 24, 0; .word 1, 0xFFFF, 0xFFFF; .quad 65; .quad 0x100008600
+dap_cross:    .byte 24, 0; .word 1, 0xFFFF, 0xFFFF; .quad 65; .quad 0xFFFFFF00
 
 str_pairs: .byte 'A', 0x1F, 'B', 0x2E
 
 name_vbe:    .asciz "VBE"
 name_mode:   .asciz "MODE"
+name_stack:  .asciz "STACK"
+name_reboot: .asciz "REBOOT"
 name_vga:    .asciz "VGA"
 name_int12:  .asciz "INT12"
 name_e820:   .asciz "E820"
@@ -617,6 +700,8 @@ name_edd:    .asciz "EDD"
 name_drives: .asciz "DRIVES"
 name_stress: .asciz "STRESS"
 name_bounds: .asciz "BOUNDS"
+name_flat32: .asciz "FLAT32"
+name_high_ram: .asciz "E820 HIGH"
 name_write:  .asciz "WRITE"
 name_a20:    .asciz "A20"
 name_pci:    .asciz "PCIBIOS"

@@ -44,7 +44,7 @@ pub enum Console {
 /// Uses the shared `crabefi-boot` crate (`fs`, `bls`, `grub`, `linux_boot`) to
 /// scan GPT/MBR partitions for BLS (`loader/entries/*.conf`) or `grub.cfg` Linux
 /// entries and boot them directly before falling back to legacy `INT 19h`.
-#[cfg(feature = "native-boot")]
+#[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeBootConfig {
     /// Scan discovered storage disks for BLS / GRUB Linux entries before MBR boot.
@@ -66,6 +66,7 @@ pub struct PlatformConfig<'a> {
     pub firmware_region: (u64, u64),
     /// Physical address of the 64-bit identity-mapped PML4 (< 4 GiB) used by
     /// the 16-bit <-> 64-bit BIOS trampoline.
+    #[cfg(target_arch = "x86_64")]
     pub pml4_phys: u64,
     /// Optional linear framebuffer (e.g. from coreboot `LB_TAG_FRAMEBUFFER` or `fstart`).
     pub framebuffer: Option<FramebufferConfig>,
@@ -84,6 +85,6 @@ pub struct PlatformConfig<'a> {
     /// `crabios` halts instead.
     pub reset: Option<&'static dyn ResetHandler>,
     /// Optional direct Linux boot configuration (shared `crabefi-boot` BLS/GRUB/bzImage).
-    #[cfg(feature = "native-boot")]
+    #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
     pub native_boot: Option<NativeBootConfig>,
 }

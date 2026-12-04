@@ -1,10 +1,10 @@
-//! 64-bit BIOS interrupt dispatcher invoked by the 16-bit shim trampoline.
+//! BIOS interrupt dispatcher invoked by the 16-bit shim trampoline.
 
 use crate::bios::{int1a, int09, int10, int13, int15, int16, int19};
 use crate::bregs::Bregs;
 
-/// Entry point called by `shim16.S` in 64-bit long mode with interrupts
-/// disabled. `regs` points at the frame the shim built on the caller's stack.
+/// Called in 32-bit protected mode or 64-bit long mode with interrupts
+/// disabled. `regs` is the aligned copy of the caller's register frame.
 pub extern "C" fn crabios_dispatch(regs: &mut Bregs) {
     match regs.vector {
         0x09 => int09::handle(),

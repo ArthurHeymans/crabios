@@ -124,7 +124,15 @@ fn transfer(dir: Dir, dl: u8, lba: u64, count: u16, buf: u64) -> Result<(), (u8,
     {
         return Err((DISK_RET_ESECTOR, 0));
     }
+    if count == 0 {
+        return Ok(());
+    }
     let bytes_total = count as u64 * SECTOR as u64;
+    // Reject buffers that don't fit in the current CPU's address space
+    // (e.g. a 64-bit DAP address >= 4 GiB in the 32-bit build).
+    if !crate::phys_range_fits(buf, bytes_total) {
+        return Err((DISK_RET_EPARAM, 0));
+    }
     if buf
         .checked_add(bytes_total)
         .is_none_or(|end| e820::overlaps_crabios(buf, end))

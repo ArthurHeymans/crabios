@@ -115,6 +115,9 @@ pub struct CorebootTables {
 
 /// Read a `T` at physical address `addr`.
 fn read_at<T: FromBytes + KnownLayout + Immutable>(addr: u64) -> Option<T> {
+    if addr == 0 || !addressable(addr, core::mem::size_of::<T>() as u64) {
+        return None;
+    }
     // SAFETY: coreboot tables and the ACPI tables they reference are in
     // identity-mapped memory.
     let bytes =
@@ -122,15 +125,42 @@ fn read_at<T: FromBytes + KnownLayout + Immutable>(addr: u64) -> Option<T> {
     T::read_from_bytes(bytes).ok()
 }
 
+fn addressable_under(base: u64, size: u64, max_addr: u64) -> bool {
+    size.checked_sub(1)
+        .and_then(|last| base.checked_add(last))
+        .is_some_and(|last| last <= max_addr)
+}
+
+fn addressable(base: u64, size: u64) -> bool {
+    addressable_under(base, size, usize::MAX as u64)
+}
+
+fn root_sdt(rsdp: &[u8; 36], max_addr: u64) -> (u64, usize) {
+    let xsdt = u64::from_le_bytes(rsdp[24..32].try_into().unwrap_or_default());
+    if rsdp[15] >= 2 && xsdt != 0 && addressable_under(xsdt, 36, max_addr) {
+        (xsdt, 8)
+    } else {
+        (
+            u64::from(u32::from_le_bytes(
+                rsdp[16..20].try_into().unwrap_or_default(),
+            )),
+            4,
+        )
+    }
+}
+
 /// Find the RSDP at the start of coreboot's CBMEM `ACPI` area.
 fn rsdp_in_area(base: u64, size: u32) -> Option<u64> {
-    (base..base + (size as u64).min(0x1000))
+    (base..base.saturating_add(u64::from(size).min(0x1000)))
         .step_by(16)
         .find(|&a| read_at::<[u8; 8]>(a).is_some_and(|sig| &sig == b"RSD PTR "))
 }
 
 /// PCIe ECAM regions from the ACPI MCFG table.
-pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
+///
+/// # Safety
+/// The RSDP and the tables it refers to must point into readable physical memory.
+pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
     let mut out = Vec::new();
     let Some(rsdp_bytes) = read_at::<[u8; 36]>(rsdp) else {
         return out;
@@ -138,16 +168,7 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
     if &rsdp_bytes[..8] != b"RSD PTR " {
         return out;
     }
-    let rev = rsdp_bytes[15];
-    let xsdt = u64::from_le_bytes(rsdp_bytes[24..32].try_into().unwrap_or_default());
-    let (sdt, entry_size) = if rev >= 2 && xsdt != 0 {
-        (xsdt, 8)
-    } else {
-        (
-            u32::from_le_bytes(rsdp_bytes[16..20].try_into().unwrap_or_default()) as u64,
-            4,
-        )
-    };
+    let (sdt, entry_size) = root_sdt(&rsdp_bytes, usize::MAX as u64);
     if sdt == 0 {
         return out;
     }
@@ -155,7 +176,14 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
     else {
         return out;
     };
-    for ptr in (sdt + 36..sdt + len as u64).step_by(entry_size) {
+    let Some(header_size) = len.checked_sub(36) else {
+        return out;
+    };
+    if !addressable(sdt, u64::from(len)) {
+        return out;
+    }
+    for i in 0..header_size as usize / entry_size {
+        let ptr = sdt + 36 + (i * entry_size) as u64;
         let table = if entry_size == 8 {
             read_at::<U64>(ptr).map(|v| v.get())
         } else {
@@ -169,7 +197,14 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
             continue;
         }
         let mcfg_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        for entry in (table + 44..table + mcfg_len).step_by(16) {
+        let Some(entries_size) = mcfg_len.checked_sub(44) else {
+            continue;
+        };
+        if !addressable(table, mcfg_len) {
+            continue;
+        }
+        for i in 0..entries_size / 16 {
+            let entry = table + 44 + i * 16;
             let Some(e) = read_at::<[u8; 16]>(entry) else {
                 break;
             };
@@ -179,7 +214,10 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
                 bus_start: e[10],
                 bus_end: e[11],
             };
-            if region.is_valid() {
+            if region
+                .byte_len()
+                .is_some_and(|size| addressable(region.base, size))
+            {
                 let _ = out.push(region);
             }
         }
@@ -190,14 +228,7 @@ pub fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
 /// Locate the coreboot table header (checking `hint`, then `0x0000..0x1000` and `0xF0000..0x100000`).
 fn find_header(hint: u64) -> Option<u64> {
     let check = |addr: u64| -> bool {
-        if addr == 0 {
-            return false;
-        }
-        // SAFETY: Scanning known coreboot table locations in identity-mapped RAM.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(addr as *const u8, core::mem::size_of::<LbHeader>())
-        };
-        let Ok((hdr, _)) = LbHeader::read_from_prefix(bytes) else {
+        let Some(hdr) = read_at::<LbHeader>(addr) else {
             return false;
         };
         hdr.signature == LB_HEADER_SIGNATURE
@@ -219,7 +250,11 @@ fn find_header(hint: u64) -> Option<u64> {
 }
 
 /// Parse coreboot's memory map and optional linear framebuffer record.
-pub fn parse_tables(hint: u64) -> CorebootTables {
+///
+/// # Safety
+/// A nonzero hint and any table pointers must refer to readable memory. The
+/// legacy low-memory locations used by the fallback scan must also be readable.
+pub unsafe fn parse_tables(hint: u64) -> CorebootTables {
     let mut out = CorebootTables::default();
     let Some(mut hdr_addr) = find_header(hint) else {
         return out;
@@ -235,18 +270,26 @@ pub fn parse_tables(hint: u64) -> CorebootTables {
             break;
         };
 
-        let table_start = hdr_addr + hdr.header_bytes.get() as u64;
-        let table_end = table_start + hdr.table_bytes.get() as u64;
+        let Some(table_start) = hdr_addr.checked_add(u64::from(hdr.header_bytes.get())) else {
+            break;
+        };
+        let table_len = u64::from(hdr.table_bytes.get());
+        let Some(table_end) = table_start.checked_add(table_len) else {
+            break;
+        };
+        if !addressable(table_start, table_len) {
+            break;
+        }
         let mut cursor = table_start;
         let mut forwarded = None;
 
-        while cursor + 8 <= table_end {
+        while table_end - cursor >= 8 {
             let rec_bytes = unsafe { core::slice::from_raw_parts(cursor as *const u8, 8) };
             let Ok((rec, _)) = LbRecord::read_from_prefix(rec_bytes) else {
                 break;
             };
             let rec_size = rec.size.get();
-            if rec_size < 8 || cursor + rec_size as u64 > table_end {
+            if rec_size < 8 || u64::from(rec_size) > table_end - cursor {
                 break;
             }
 
@@ -345,6 +388,9 @@ pub fn parse_tables(hint: u64) -> CorebootTables {
         }
 
         if let Some(next) = forwarded {
+            if !addressable(next, core::mem::size_of::<LbHeader>() as u64) || next == 0 {
+                break;
+            }
             hdr_addr = next;
         } else {
             break;
@@ -357,4 +403,55 @@ pub fn parse_tables(hint: u64) -> CorebootTables {
         out.acpi_rsdp = rsdp_in_area(base, size);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inclusive_address_space_limits() {
+        let max = u64::from(u32::MAX);
+        assert!(!addressable_under(0, 0, max));
+        assert!(addressable_under(max - 0xff, 0x100, max));
+        assert!(!addressable_under(max - 0xff, 0x101, max));
+        assert!(!addressable_under(u64::MAX, 2, u64::MAX));
+    }
+
+    #[test]
+    fn high_xsdt_falls_back_to_rsdt_on_i686() {
+        let mut rsdp = [0; 36];
+        rsdp[15] = 2;
+        rsdp[16..20].copy_from_slice(&0x1000u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+        assert_eq!(root_sdt(&rsdp, u64::from(u32::MAX)), (0x1000, 4));
+        assert_eq!(root_sdt(&rsdp, u64::MAX), (0x1_0000_1000, 8));
+    }
+
+    #[test]
+    fn mcfg_parser_reads_complete_entries() {
+        let mut mcfg = [0u8; 61];
+        mcfg[..4].copy_from_slice(b"MCFG");
+        mcfg[4..8].copy_from_slice(&61u32.to_le_bytes());
+        mcfg[44..52].copy_from_slice(&0xb000_0000u64.to_le_bytes());
+        mcfg[55] = 127;
+        let mut xsdt = [0u8; 44];
+        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        xsdt[36..44].copy_from_slice(&(mcfg.as_ptr() as u64).to_le_bytes());
+        let mut rsdp = [0u8; 36];
+        rsdp[..8].copy_from_slice(b"RSD PTR ");
+        rsdp[15] = 2;
+        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+        // SAFETY: all table pointers refer to the live arrays above.
+        let regions = unsafe { mcfg_regions(rsdp.as_ptr() as u64) };
+        assert_eq!(
+            regions.as_slice(),
+            &[PciEcamRegion {
+                base: 0xb000_0000,
+                segment: 0,
+                bus_start: 0,
+                bus_end: 127
+            }]
+        );
+    }
 }

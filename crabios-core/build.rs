@@ -14,8 +14,13 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shim_src.display());
     println!("cargo:rerun-if-changed={}", shim_ld.display());
 
+    let (as_flag, ld_emul, rust64) = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => ("--64", "elf_x86_64", "RUST64=1"),
+        Ok("x86") => ("--32", "elf_i386", "RUST64=0"),
+        _ => panic!("crabios requires an x86 or x86_64 target"),
+    };
     let status = Command::new("as")
-        .args(["--64", "-o"])
+        .args([as_flag, "--defsym", rust64, "-o"])
         .arg(&shim_obj)
         .arg(&shim_src)
         .status()
@@ -23,7 +28,7 @@ fn main() {
     assert!(status.success(), "as failed on shim16.S");
 
     let status = Command::new("ld")
-        .args(["-m", "elf_x86_64", "-T"])
+        .args(["-m", ld_emul, "-T"])
         .arg(&shim_ld)
         .arg("-o")
         .arg(&shim_elf)

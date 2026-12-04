@@ -44,9 +44,13 @@ jobs:
       - name: Run Clippy (firmware + xtask)
         run: |
           cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
-          cargo clippy --workspace --target x86_64-unknown-none --features crabios-core/ext4 -- -D warnings
-          cargo clippy -p crabios-core --tests --target x86_64-unknown-linux-gnu -- -D warnings
-          cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --workspace --target x86_64-unknown-none \
+            --features crabios-core/ext4 -- -D warnings
+          cargo clippy -p crabios-core --tests \
+            --target x86_64-unknown-linux-gnu -- -D warnings
+          cargo clippy --manifest-path xtask/Cargo.toml --all-targets \
+            -- -D warnings
+          cargo xtask clippy --arch i686
 
   unit-tests:
     name: Unit tests
@@ -58,9 +62,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-      - name: Run crabios-core and xtask unit tests
+      - name: Run firmware and xtask unit tests
         run: |
           cargo test -p crabios-core --lib --target x86_64-unknown-linux-gnu
+          cargo test -p crabios-coreboot --lib --target x86_64-unknown-linux-gnu
           cargo test --manifest-path xtask/Cargo.toml
 
   qemu-and-panic-audit:
@@ -78,6 +83,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 zstd coreboot-utils binutils \
             dosfstools mtools syslinux syslinux-common
-      - name: Build, audit the BIOS runtime, and run the QEMU scenarios
-        run: |
-          cargo run --manifest-path xtask/Cargo.toml -- test-qemu
+      - name: Audit and test the x86-64 payload
+        run: cargo xtask test-qemu
+      - name: Audit and test the i686 payload on a CPU without long mode
+        run: cargo xtask test-qemu --arch i686
