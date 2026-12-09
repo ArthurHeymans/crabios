@@ -207,6 +207,12 @@ pub fn install(
         core::ptr::copy_nonoverlapping(SHIM16_BIN.as_ptr(), FSEG_BASE as *mut u8, SHIM16_BIN.len());
         let fseg = core::slice::from_raw_parts(FSEG_BASE as *const u8, SHIM16_BIN.len());
         if fseg != SHIM16_BIN {
+            // Relock before returning: the embedder may keep running after
+            // an install error, and must not inherit a writable F-segment.
+            match legacy_region {
+                Some(region) => region.make_fseg_read_only(),
+                None => builtin_pam(false),
+            }
             return Err(InstallError::FsegNotWritable);
         }
 

@@ -12,6 +12,8 @@ use spin::Mutex;
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::platform::PhysRange;
+
 pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
 pub const E820_ACPI: u32 = 3;
@@ -87,9 +89,9 @@ fn rank(kind: u32) -> u8 {
     }
 }
 
-/// Build a sanitized E820 map from `platform` regions and `reserved` ranges
-/// (`[start, end)`, always typed `E820_RESERVED`).
-pub fn build(platform: &[MemoryRegion], reserved: &[(u64, u64)]) -> Result<E820Map, E820Error> {
+/// Build a sanitized E820 map from `platform` regions and `reserved`
+/// ranges (always typed `E820_RESERVED`).
+pub fn build(platform: &[MemoryRegion], reserved: &[PhysRange]) -> Result<E820Map, E820Error> {
     if platform.len() > MAX_PLATFORM_REGIONS {
         return Err(E820Error::TooManyRegions);
     }
@@ -104,10 +106,8 @@ pub fn build(platform: &[MemoryRegion], reserved: &[(u64, u64)]) -> Result<E820M
             let _ = ranges.push((r.base, end, region_kind(r.region_type)));
         }
     }
-    for &(start, end) in reserved {
-        if end > start {
-            let _ = ranges.push((start, end, E820_RESERVED));
-        }
+    for range in reserved {
+        let _ = ranges.push((range.start(), range.end(), E820_RESERVED));
     }
 
     let mut all: Vec<u64, MAX_ENTRIES> = Vec::new();
@@ -147,16 +147,9 @@ pub fn build(platform: &[MemoryRegion], reserved: &[(u64, u64)]) -> Result<E820M
     Ok(map)
 }
 
-/// Install the E820 map built from the platform map, reserving the legacy
-/// BIOS areas (`low_reserved`), the firmware image and the BIOS pool.
-pub fn init(
-    platform_map: &[MemoryRegion],
-    low_reserved: (u64, u64),
-    firmware_region: (u64, u64),
-    bios_pool: (u64, u64),
-) -> Result<(), E820Error> {
-    let map = build(platform_map, &[low_reserved, firmware_region, bios_pool])?;
-
+/// Install a built E820 map to serve from `INT 15h`, recording
+/// `protected` ranges (firmware image and BIOS pool) as owned by crabios.
+pub fn install(map: E820Map, protected: &[PhysRange]) {
     log::info!("E820 memory map ({} entries):", map.len());
     for e in &map {
         log::info!(
@@ -170,9 +163,9 @@ pub fn init(
     let mut st = STATE.lock();
     st.map = map;
     st.protected.clear();
-    let _ = st.protected.push(firmware_region);
-    let _ = st.protected.push(bios_pool);
-    Ok(())
+    for range in protected {
+        let _ = st.protected.push((range.start(), range.end()));
+    }
 }
 
 /// Return entry `index` and the continuation index (0 after the last entry).
@@ -255,7 +248,14 @@ mod tests {
             region(0xA0000, 0x60000, RegionType::Reserved),
             region(0x10_0000, 0x1FF0_0000, RegionType::Ram),
         ];
-        let map = build(&platform, &[(0x9FC00, 0x10_0000), (0x200_0000, 0x210_0000)]).unwrap();
+        let map = build(
+            &platform,
+            &[
+                PhysRange::new(0x9FC00, 0x10_0000).unwrap(),
+                PhysRange::new(0x200_0000, 0x210_0000).unwrap(),
+            ],
+        )
+        .unwrap();
         assert_eq!(
             entries(&map),
             [
@@ -299,8 +299,118 @@ mod tests {
             region(0x10_0000, 0x7F0_0000, RegionType::Ram), // 1 MiB .. 128 MiB
         ];
         // crabios image at 32 MiB splits the RAM above 16 MiB.
-        let map = build(&platform, &[(0x200_0000, 0x210_0000)]).unwrap();
+        let map = build(
+            &platform,
+            &[PhysRange::new(0x200_0000, 0x210_0000).unwrap()],
+        )
+        .unwrap();
         assert_eq!(e801_sizes_of(&map), (15 * 1024, 256));
         assert_eq!(ext_mem_kib_of(&map), 31 * 1024);
+    }
+
+    /// Tiny deterministic PRNG (xorshift64*): reproducible model tests
+    /// without a dev-dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn build_output_is_sorted_disjoint_merged_and_covering() {
+        const TYPES: [RegionType; 4] = [
+            RegionType::Ram,
+            RegionType::Reserved,
+            RegionType::AcpiReclaimable,
+            RegionType::AcpiNvs,
+        ];
+        let mut rng = Rng(0x00C0FFEE);
+        for _ in 0..60 {
+            let mut platform = std::vec::Vec::new();
+            for _ in 0..(1 + rng.below(10)) {
+                platform.push(region(
+                    rng.below(64) * 0x1000,
+                    (1 + rng.below(32)) * 0x1000,
+                    TYPES[rng.below(4) as usize],
+                ));
+            }
+            let mut reserved = std::vec::Vec::new();
+            for _ in 0..rng.below(3) {
+                let s = rng.below(64) * 0x1000;
+                reserved.push((s, s + rng.below(8) * 0x1000));
+            }
+            let reserved_phys: std::vec::Vec<PhysRange> = reserved
+                .iter()
+                .filter_map(|&(s, e)| PhysRange::new(s, e))
+                .collect();
+            let map = build(&platform, &reserved_phys).unwrap();
+            for e in &map {
+                assert!(e.length.get() > 0);
+                assert_eq!(e.end(), e.base.get() + e.length.get());
+            }
+            for w in map.windows(2) {
+                assert!(w[0].end() <= w[1].base.get(), "overlapping output");
+                if w[0].end() == w[1].base.get() {
+                    assert_ne!(w[0].kind.get(), w[1].kind.get(), "adjacent not merged");
+                }
+            }
+            let mut pts = std::vec::Vec::new();
+            for r in &platform {
+                pts.push(r.base);
+                pts.push(r.base + r.size - 1);
+            }
+            for &(s, e) in &reserved {
+                if e > s {
+                    pts.push(s);
+                    pts.push(e - 1);
+                }
+            }
+            for p in pts {
+                let in_reserved = reserved.iter().any(|&(s, e)| s <= p && p < e);
+                let in_platform = platform.iter().any(|r| r.base <= p && p < r.base + r.size);
+                let hit = map.iter().find(|e| e.base.get() <= p && p < e.end());
+                if in_reserved {
+                    assert_eq!(
+                        hit.map(|e| e.kind.get()),
+                        Some(E820_RESERVED),
+                        "point {p:#x} inside a reservation"
+                    );
+                } else if in_platform {
+                    assert!(hit.is_some(), "point {p:#x} lost by build");
+                    // Winner selection: most restrictive covering type
+                    // (reserved > ACPI NVS > ACPI reclaimable > RAM),
+                    // restated here from the module spec as the oracle.
+                    fn rank_of(kind: u32) -> u8 {
+                        match kind {
+                            E820_RAM => 1,
+                            E820_ACPI => 2,
+                            E820_NVS => 3,
+                            _ => 4,
+                        }
+                    }
+                    let expected = platform
+                        .iter()
+                        .filter(|r| r.base <= p && p < r.base + r.size)
+                        .map(|r| region_kind(r.region_type))
+                        .max_by_key(|&kind| rank_of(kind));
+                    assert_eq!(
+                        hit.map(|e| e.kind.get()),
+                        expected,
+                        "point {p:#x} has wrong winning type"
+                    );
+                }
+            }
+        }
     }
 }

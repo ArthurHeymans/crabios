@@ -50,7 +50,16 @@ The BIOS runtime is **not** abort-free. The remaining sites are almost all in th
 
 ### Build and Test
 
-Run `cargo xtask` commands from the repository root.
+Run `cargo xtask` commands from the repository root. The verification tiers
+CI runs are `verify fast` (fmt, clippy, unit tests), `verify qemu` (abort
+audit + all QEMU scenarios on both architectures), `verify miri` (host tests
+under Miri), and `verify full` (fast + qemu + miri):
+
+```bash
+cargo xtask verify fast
+cargo xtask verify qemu
+cargo xtask verify full
+```
 
 ```bash
 # Build the payload, run the abort audit, pack it into the QEMU Q35 coreboot
@@ -69,11 +78,6 @@ cargo xtask build --arch i686
 # Run all i686 scenarios without long mode, and lint the i686 build
 cargo xtask test-qemu --arch i686
 cargo xtask clippy --arch i686
-
-# Host unit tests
-cargo test -p crabios-core --lib --target x86_64-unknown-linux-gnu
-cargo test -p crabios-coreboot --lib --target x86_64-unknown-linux-gnu
-cargo test --manifest-path xtask/Cargo.toml
 ```
 
 The QEMU scenarios are:
@@ -92,13 +96,13 @@ The base coreboot ROMs and how to rebuild them are described in [`firmware/READM
 
 | Crate | Description |
 | --- | --- |
-| `crabios-core` | `no_std` BIOS library for i686 and x86-64 (`PlatformConfig` + `init_platform()`) and embedded 16-bit F-segment shim |
+| `crabios-core` | `no_std` BIOS library for i686 and x86-64 (staged `Platform` initialization) and embedded 16-bit F-segment shim |
 | `crabios-coreboot` | Standalone coreboot ELF32 or ELF64 payload; passes the coreboot memory map, framebuffer, serial console, RSDP, SMBIOS, and PCIe ECAM to the BIOS |
 | `xtask` | Release build, abort audit, coreboot ROM packaging, and QEMU scenarios |
 
-### Embedding (`PlatformConfig`)
+### Embedding
 
-`init_platform()` takes over the CPU's GDT/IDT and never returns. The embedder supplies its memory map and image range (reserved in E820), and can provide a timer, console, framebuffer, ECAM regions, block devices, ACPI RSDP, SMBIOS entry point, `LegacyRegion` control, and a `ResetHandler`. On x86-64, enter in long mode and supply the physical address of the identity-mapping PML4 below 4 GiB. On i686, enter in flat ring-0 protected mode with paging disabled, interrupts disabled, and A20 enabled; there is no PML4 field.
+Initialization is staged and typestate-checked: `Platform::new(memory_map, firmware_regions)` → `console(console)` → `plan(Config)` → `install()` → `boot()`. The console stage registers the serial driver first (and claims the one-shot init slot); `plan` is pure — it validates the inputs that determine the memory layout (region counts, pool placement, PML4) and computes it before anything irreversible happens; `install` executes the plan and takes over the CPU's GDT/IDT (a few optional inputs deliberately degrade there instead: invalid ECAM regions fall back to legacy PCI access, invalid framebuffer parameters are filtered out by display init). Each fallible stage returns a typed error (`ConsoleError`/`ConfigError`/`InstallError`; crabios never halts on the embedder's behalf — logging and stopping is the embedder's policy, on the console registered in stage one), and `boot()` never returns. The embedder supplies its raw memory map and its own live regions as `PhysRange`s (reserved in E820; crabios sanitizes the map itself), a console to `console()`, and framebuffer, ECAM regions, block devices, ACPI RSDP, SMBIOS entry point, `LegacyRegion` control, and a `ResetHandler` in `Config`. On x86-64, enter in long mode and supply the physical address of the identity-mapping PML4 below 4 GiB; on i686, enter in flat ring-0 protected mode with paging disabled, interrupts disabled, and A20 enabled — there is no PML4 field.
 
 ### Cargo Features (`crabios-core`)
 

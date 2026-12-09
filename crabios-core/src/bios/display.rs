@@ -161,9 +161,10 @@ impl TextScreen {
         }
     }
 
-    /// Scroll `win` up (`up`) or down by `lines`, filling with blanks of
+    /// Scroll `win` in `dir` by `lines`, filling with blanks of
     /// `attr`. `lines == 0` or more than the window height clears it.
-    pub fn scroll(&mut self, win: Window, lines: usize, attr: u8, up: bool) {
+    pub fn scroll(&mut self, win: Window, lines: usize, attr: u8, dir: ScrollDir) {
+        let up = dir == ScrollDir::Up;
         let height = win.bottom - win.top + 1;
         let lines = if lines == 0 || lines > height {
             height
@@ -198,14 +199,46 @@ const fn blank(attr: u8) -> u16 {
     ((attr as u16) << 8) | b' ' as u16
 }
 
+/// Direction of a scroll operation (`INT 10h AH=06h` scrolls up,
+/// `AH=07h` scrolls down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDir {
+    Up,
+    Down,
+}
+
+/// Active display mode. `VbeLfb` retains the last text-mode number because
+/// `INT 10h AH=0Fh` still reports it after a VBE mode is set; the old
+/// parallel `video_mode: u8` + `vbe_mode: u16` fields permitted text/VBE
+/// combinations no setter ever produced.
+#[derive(Clone, Copy)]
+enum DisplayMode {
+    Text(u8),
+    VbeLfb { video_mode: u8 },
+}
+
+impl DisplayMode {
+    fn video_mode(self) -> u8 {
+        match self {
+            DisplayMode::Text(num) | DisplayMode::VbeLfb { video_mode: num } => num,
+        }
+    }
+
+    fn vbe_mode(self) -> u16 {
+        match self {
+            DisplayMode::Text(_) => VBE_TEXT_MODE,
+            DisplayMode::VbeLfb { .. } => VBE_LFB_MODE,
+        }
+    }
+}
+
 struct DisplayState {
     fb: Option<FramebufferConfig>,
     screen: TextScreen,
     col: usize,
     row: usize,
     cursor_shape: u16,
-    video_mode: u8,
-    vbe_mode: u16,
+    mode: DisplayMode,
 }
 
 static DISPLAY: Mutex<DisplayState> = Mutex::new(DisplayState {
@@ -214,14 +247,14 @@ static DISPLAY: Mutex<DisplayState> = Mutex::new(DisplayState {
     col: 0,
     row: 0,
     cursor_shape: DEFAULT_CURSOR_SHAPE,
-    video_mode: TEXT_MODE,
-    vbe_mode: VBE_TEXT_MODE,
+    mode: DisplayMode::Text(TEXT_MODE),
 });
 
 impl DisplayState {
     /// Text is rendered to the framebuffer unless a VBE graphics mode owns it.
     fn fb_text(&self) -> Option<FramebufferConfig> {
-        self.fb.filter(|_| self.vbe_mode == VBE_TEXT_MODE)
+        self.fb
+            .filter(|_| matches!(self.mode, DisplayMode::Text(_)))
     }
 
     fn put(&mut self, row: usize, col: usize, cell: u16) {
@@ -236,8 +269,9 @@ impl DisplayState {
         (self.screen.get(self.row, self.col) >> 8) as u8
     }
 
-    fn scroll(&mut self, win: Window, lines: usize, attr: u8, up: bool) {
-        self.screen.scroll(win, lines, attr, up);
+    fn scroll(&mut self, win: Window, lines: usize, attr: u8, dir: ScrollDir) {
+        let up = dir == ScrollDir::Up;
+        self.screen.scroll(win, lines, attr, dir);
         for row in win.top..=win.bottom {
             for col in win.left..=win.right {
                 write_vga_cell(row * COLS + col, self.screen.get(row, col));
@@ -250,7 +284,7 @@ impl DisplayState {
             } else {
                 height - lines
             };
-            fb_move_rows(&fb, win, lines, moved, up);
+            fb_move_rows(&fb, win, lines, moved, dir);
             // Redraw the newly exposed rows.
             for i in 0..height - moved {
                 let row = if up { win.bottom - i } else { win.top + i };
@@ -265,7 +299,7 @@ impl DisplayState {
         self.row += 1;
         if self.row >= ROWS {
             let attr = self.attr_at_cursor();
-            self.scroll(Window::FULL, 1, attr, true);
+            self.scroll(Window::FULL, 1, attr, ScrollDir::Up);
             self.row = ROWS - 1;
         }
     }
@@ -320,7 +354,7 @@ impl DisplayState {
         unsafe {
             let w8 = |off: u64, v: u8| core::ptr::write_volatile((BDA_PHYS + off) as *mut u8, v);
             let w16 = |off: u64, v: u16| core::ptr::write_volatile((BDA_PHYS + off) as *mut u16, v);
-            w8(0x49, self.video_mode);
+            w8(0x49, self.mode.video_mode());
             w16(0x4A, COLS as u16);
             w16(0x4C, (CELLS * 2).next_multiple_of(0x1000) as u16);
             w16(0x4E, 0);
@@ -354,8 +388,7 @@ pub fn init(fb: Option<FramebufferConfig>) {
     st.col = 0;
     st.row = 0;
     st.cursor_shape = DEFAULT_CURSOR_SHAPE;
-    st.video_mode = TEXT_MODE;
-    st.vbe_mode = VBE_TEXT_MODE;
+    st.mode = DisplayMode::Text(TEXT_MODE);
     st.redraw_all();
     st.sync_bda();
     match st.fb {
@@ -412,8 +445,7 @@ pub fn set_video_mode(mode: u8) -> bool {
         return false;
     }
     let mut st = DISPLAY.lock();
-    st.video_mode = num;
-    st.vbe_mode = VBE_TEXT_MODE;
+    st.mode = DisplayMode::Text(num);
     st.col = 0;
     st.row = 0;
     if mode & 0x80 == 0 {
@@ -425,7 +457,7 @@ pub fn set_video_mode(mode: u8) -> bool {
 }
 
 pub fn video_mode() -> u8 {
-    DISPLAY.lock().video_mode
+    DISPLAY.lock().mode.video_mode()
 }
 
 pub fn set_vbe_mode(mode: u16) -> bool {
@@ -435,7 +467,9 @@ pub fn set_vbe_mode(mode: u16) -> bool {
     if num == VBE_LFB_MODE
         && let Some(fb) = st.fb
     {
-        st.vbe_mode = VBE_LFB_MODE;
+        st.mode = DisplayMode::VbeLfb {
+            video_mode: st.mode.video_mode(),
+        };
         if !keep_memory {
             clear_fb(&fb);
         }
@@ -449,7 +483,7 @@ pub fn set_vbe_mode(mode: u16) -> bool {
 }
 
 pub fn vbe_mode() -> u16 {
-    DISPLAY.lock().vbe_mode
+    DISPLAY.lock().mode.vbe_mode()
 }
 
 /// Size and position of the reserved channel above the colour channels.
@@ -557,8 +591,8 @@ pub fn write_string(row: u8, col: u8, chars: impl Iterator<Item = (u8, u8)>, upd
 }
 
 /// `INT 10h AH=06h/07h`: scroll `win` up or down by `lines` (0 = clear).
-pub fn scroll(win: Window, lines: u8, attr: u8, up: bool) {
-    DISPLAY.lock().scroll(win, lines as usize, attr, up);
+pub fn scroll(win: Window, lines: u8, attr: u8, dir: ScrollDir) {
+    DISPLAY.lock().scroll(win, lines as usize, attr, dir);
 }
 
 fn write_vga_cell(index: usize, cell: u16) {
@@ -579,7 +613,7 @@ fn clear_fb(fb: &FramebufferConfig) {
 
 /// Move the framebuffer pixels of the `moved` surviving text rows of `win`
 /// by `lines` rows.
-fn fb_move_rows(fb: &FramebufferConfig, win: Window, lines: usize, moved: usize, up: bool) {
+fn fb_move_rows(fb: &FramebufferConfig, win: Window, lines: usize, moved: usize, dir: ScrollDir) {
     if moved == 0 {
         return;
     }
@@ -591,7 +625,7 @@ fn fb_move_rows(fb: &FramebufferConfig, win: Window, lines: usize, moved: usize,
     let rows_px = moved as u32 * CELL_H;
     for i in 0..rows_px {
         // Process rows in the direction that never overwrites unread data.
-        let (dst_y, src_y) = if up {
+        let (dst_y, src_y) = if dir == ScrollDir::Up {
             let dst = win.top as u32 * CELL_H + i;
             (dst, dst + shift_px)
         } else {
@@ -701,7 +735,7 @@ mod tests {
     fn scroll_up_only_touches_window() {
         let mut s = screen_with_rows();
         let win = Window::clamp(2, 10, 5, 20).unwrap();
-        s.scroll(win, 1, 0x1F, true);
+        s.scroll(win, 1, 0x1F, ScrollDir::Up);
         assert_eq!(ch(&s, 2, 10), b'D');
         assert_eq!(ch(&s, 4, 20), b'F');
         assert_eq!(s.cells[5 * COLS + 15], blank(0x1F));
@@ -715,13 +749,13 @@ mod tests {
     fn scroll_down_and_clear() {
         let mut s = screen_with_rows();
         let win = Window::clamp(0, 0, 3, 79).unwrap();
-        s.scroll(win, 2, 0x07, false);
+        s.scroll(win, 2, 0x07, ScrollDir::Down);
         assert_eq!(ch(&s, 0, 0), b' ');
         assert_eq!(ch(&s, 1, 0), b' ');
         assert_eq!(ch(&s, 2, 0), b'A');
         assert_eq!(ch(&s, 3, 0), b'B');
         assert_eq!(ch(&s, 4, 0), b'E');
-        s.scroll(win, 0, 0x30, true);
+        s.scroll(win, 0, 0x30, ScrollDir::Up);
         assert!((0..=3).all(|r| s.cells[r * COLS] == blank(0x30)));
     }
 
