@@ -303,4 +303,106 @@ mod tests {
         assert_eq!(e801_sizes_of(&map), (15 * 1024, 256));
         assert_eq!(ext_mem_kib_of(&map), 31 * 1024);
     }
+
+    /// Tiny deterministic PRNG (xorshift64*): reproducible model tests
+    /// without a dev-dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn build_output_is_sorted_disjoint_merged_and_covering() {
+        const TYPES: [RegionType; 4] = [
+            RegionType::Ram,
+            RegionType::Reserved,
+            RegionType::AcpiReclaimable,
+            RegionType::AcpiNvs,
+        ];
+        let mut rng = Rng(0x00C0FFEE);
+        for _ in 0..60 {
+            let mut platform = std::vec::Vec::new();
+            for _ in 0..(1 + rng.below(10)) {
+                platform.push(region(
+                    rng.below(64) * 0x1000,
+                    (1 + rng.below(32)) * 0x1000,
+                    TYPES[rng.below(4) as usize],
+                ));
+            }
+            let mut reserved = std::vec::Vec::new();
+            for _ in 0..rng.below(3) {
+                let s = rng.below(64) * 0x1000;
+                reserved.push((s, s + rng.below(8) * 0x1000));
+            }
+            let map = build(&platform, &reserved).unwrap();
+            for e in &map {
+                assert!(e.length.get() > 0);
+                assert_eq!(e.end(), e.base.get() + e.length.get());
+            }
+            for w in map.windows(2) {
+                assert!(w[0].end() <= w[1].base.get(), "overlapping output");
+                if w[0].end() == w[1].base.get() {
+                    assert_ne!(w[0].kind.get(), w[1].kind.get(), "adjacent not merged");
+                }
+            }
+            let mut pts = std::vec::Vec::new();
+            for r in &platform {
+                pts.push(r.base);
+                pts.push(r.base + r.size - 1);
+            }
+            for &(s, e) in &reserved {
+                if e > s {
+                    pts.push(s);
+                    pts.push(e - 1);
+                }
+            }
+            for p in pts {
+                let in_reserved = reserved.iter().any(|&(s, e)| s <= p && p < e);
+                let in_platform = platform.iter().any(|r| r.base <= p && p < r.base + r.size);
+                let hit = map.iter().find(|e| e.base.get() <= p && p < e.end());
+                if in_reserved {
+                    assert_eq!(
+                        hit.map(|e| e.kind.get()),
+                        Some(E820_RESERVED),
+                        "point {p:#x} inside a reservation"
+                    );
+                } else if in_platform {
+                    assert!(hit.is_some(), "point {p:#x} lost by build");
+                    // Winner selection: most restrictive covering type
+                    // (reserved > ACPI NVS > ACPI reclaimable > RAM),
+                    // restated here from the module spec as the oracle.
+                    fn rank_of(kind: u32) -> u8 {
+                        match kind {
+                            E820_RAM => 1,
+                            E820_ACPI => 2,
+                            E820_NVS => 3,
+                            _ => 4,
+                        }
+                    }
+                    let expected = platform
+                        .iter()
+                        .filter(|r| r.base <= p && p < r.base + r.size)
+                        .map(|r| region_kind(r.region_type))
+                        .max_by_key(|&kind| rank_of(kind));
+                    assert_eq!(
+                        hit.map(|e| e.kind.get()),
+                        expected,
+                        "point {p:#x} has wrong winning type"
+                    );
+                }
+            }
+        }
+    }
 }

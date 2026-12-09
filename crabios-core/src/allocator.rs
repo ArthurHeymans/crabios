@@ -279,4 +279,78 @@ mod tests {
         );
         assert_eq!(p.alloc(1, 0..=u64::MAX, PAGE_SIZE), None);
     }
+
+    /// Tiny deterministic PRNG (xorshift64*): reproducible model tests
+    /// without a dev-dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn alloc_free_matches_model() {
+        let mut rng = Rng(0xBAD_C0DE);
+        let mut p = pool();
+        let mut live: std::vec::Vec<(u64, u64)> = std::vec::Vec::new();
+        let mut used_pages = 0u64;
+        for _ in 0..500 {
+            if live.is_empty() || rng.below(10) < 6 {
+                let pages = 1 + rng.below(8);
+                let align = [PAGE_SIZE, 0x1_0000, 0x10_0000][rng.below(3) as usize];
+                let result = p.alloc(pages, 0..=u64::MAX, align);
+                if let Some(a) = result {
+                    assert_eq!(a % align, 0);
+                    assert!(a >= BASE);
+                    assert!(a + pages * PAGE_SIZE <= BASE + PAGE_POOL_SIZE);
+                    for &(x, n) in &live {
+                        assert!(
+                            a + pages * PAGE_SIZE <= x || x + n * PAGE_SIZE <= a,
+                            "allocation {a:#x}+{pages} overlaps {x:#x}+{n}"
+                        );
+                    }
+                    live.push((a, pages));
+                    used_pages += pages;
+                } else {
+                    // Oracle: `None` is only acceptable when no aligned
+                    // placement inside the pool is disjoint from `live`.
+                    let step = align.max(PAGE_SIZE);
+                    let mut addr = BASE;
+                    let mut exists = false;
+                    while addr + pages * PAGE_SIZE <= BASE + PAGE_POOL_SIZE {
+                        let disjoint = live.iter().all(|&(x, n)| {
+                            addr + pages * PAGE_SIZE <= x || x + n * PAGE_SIZE <= addr
+                        });
+                        if disjoint {
+                            exists = true;
+                            break;
+                        }
+                        addr += step;
+                    }
+                    assert!(
+                        !exists,
+                        "alloc({pages}, align={align:#x}) returned None but a placement exists"
+                    );
+                }
+            } else {
+                let i = rng.below(live.len() as u64) as usize;
+                let (a, n) = live.swap_remove(i);
+                assert!(p.free(a, n));
+                used_pages -= n;
+                assert!(!p.free(a, n), "double free accepted");
+            }
+            assert_eq!(p.free_pages() as u64, POOL_PAGES as u64 - used_pages);
+        }
+    }
 }
