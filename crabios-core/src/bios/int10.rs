@@ -6,7 +6,7 @@ use crabefi_drivers::drivers::serial;
 use zerocopy::IntoBytes;
 use zerocopy::little_endian::{U16, U32};
 
-use crate::bios::display::{self, VbeInfoHeader, Window};
+use crate::bios::display::{self, ScrollDir, VbeInfoHeader, Window};
 use crate::bregs::Bregs;
 use crate::shim16::FSEG_SEG;
 
@@ -58,7 +58,16 @@ pub fn handle(regs: &mut Bregs) {
         // CH,CL=top-left; DH,DL=bottom-right).
         0x06 | 0x07 => {
             if let Some(win) = Window::clamp(regs.ch(), regs.cl(), regs.dh(), regs.dl()) {
-                display::scroll(win, regs.al(), regs.bh(), regs.ah() == 0x06);
+                display::scroll(
+                    win,
+                    regs.al(),
+                    regs.bh(),
+                    if regs.ah() == 0x06 {
+                        ScrollDir::Up
+                    } else {
+                        ScrollDir::Down
+                    },
+                );
             }
         }
         // AH=08h: Read character and attribute at cursor.
