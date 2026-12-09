@@ -46,3 +46,16 @@ jobs:
             dosfstools mtools syslinux syslinux-common
       - name: Run QEMU verification tier
         run: cargo xtask verify qemu
+
+  verify-miri:
+    name: Verify miri (host tests under Miri)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Run Miri verification tier
+        run: cargo xtask verify miri

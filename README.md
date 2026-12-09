@@ -52,7 +52,8 @@ The BIOS runtime is **not** abort-free. The remaining sites are almost all in th
 
 Run `cargo xtask` commands from the repository root. The verification tiers
 CI runs are `verify fast` (fmt, clippy, unit tests), `verify qemu` (abort
-audit + all QEMU scenarios on both architectures), and `verify full` (both):
+audit + all QEMU scenarios on both architectures), `verify miri` (host tests
+under Miri), and `verify full` (fast + qemu + miri):
 
 ```bash
 cargo xtask verify fast

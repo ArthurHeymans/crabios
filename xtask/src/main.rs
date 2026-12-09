@@ -5,9 +5,10 @@
 //! - `clippy`:    lint the selected firmware target.
 //! - `test-qemu [SCENARIO...]`: build, audit, and run QEMU scenarios
 //!   (default: all scenarios supported by the selected architecture).
-//! - `verify fast|qemu|full`: the tiers CI runs. `fast` is fmt, clippy
+//! - `verify fast|qemu|miri|full`: the tiers CI runs. `fast` is fmt, clippy
 //!   (all targets/features) and host unit tests; `qemu` is the abort audit
-//!   plus every QEMU scenario on both architectures; `full` is both.
+//!   plus every QEMU scenario on both architectures; `miri` runs the host
+//!   tests under Miri; `full` is fast + qemu + miri.
 //!   `verify` always covers both architectures and rejects `--arch`.
 //!
 //! All commands except `verify` accept `--arch i686` after the command
@@ -152,7 +153,9 @@ fn verify_fast(root: &Path) {
         "--check",
     ]));
 
-    println!("==> verify fast: clippy (x86_64, ext4 feature, host tests, xtask, i686)");
+    println!(
+        "==> verify fast: clippy (x86_64, ext4 feature, no-default-features, host tests, xtask, i686)"
+    );
     run(host_cargo(root).args([
         "clippy",
         "--workspace",
@@ -169,6 +172,19 @@ fn verify_fast(root: &Path) {
         "x86_64-unknown-none",
         "--features",
         "crabios-core/ext4",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    // No-default-features catches dead items that only native-boot/xhci
+    // code keeps alive in the default configuration.
+    run(host_cargo(root).args([
+        "clippy",
+        "-p",
+        "crabios-core",
+        "--no-default-features",
+        "--target",
+        "x86_64-unknown-none",
         "--",
         "-D",
         "warnings",
@@ -239,6 +255,26 @@ fn test_qemu(root: &Path, arch: Arch, selected: &[&str]) {
 fn verify_qemu(root: &Path) {
     for arch in [Arch::X86_64, Arch::I686] {
         test_qemu(root, arch, arch.scenarios());
+    }
+}
+
+/// Packages whose host tests run under Miri (listed explicitly so a new
+/// package opts in deliberately rather than inheriting interpreter noise
+/// from firmware-only code paths).
+const MIRI_PACKAGES: &[&str] = &["crabios-core", "crabios-coreboot"];
+
+fn verify_miri(root: &Path) {
+    println!("==> verify miri: {}", MIRI_PACKAGES.join(", "));
+    for package in MIRI_PACKAGES {
+        run(host_cargo(root).args([
+            "miri",
+            "test",
+            "-p",
+            package,
+            "--lib",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+        ]));
     }
 }
 
@@ -513,6 +549,13 @@ fn main() {
                     );
                     verify_qemu(&root);
                 }
+                Some("miri") => {
+                    assert!(
+                        args.next().is_none(),
+                        "unexpected arguments for verify miri"
+                    );
+                    verify_miri(&root);
+                }
                 Some("full") => {
                     assert!(
                         args.next().is_none(),
@@ -520,8 +563,11 @@ fn main() {
                     );
                     verify_fast(&root);
                     verify_qemu(&root);
+                    verify_miri(&root);
                 }
-                other => panic!("expected verify tier fast, qemu or full, got {other:?}"),
+                other => {
+                    panic!("expected verify tier fast, qemu, miri or full, got {other:?}")
+                }
             }
             println!("==> SUCCESS: verify passed");
         }
