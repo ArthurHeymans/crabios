@@ -5,8 +5,13 @@
 //! - `clippy`:    lint the selected firmware target.
 //! - `test-qemu [SCENARIO...]`: build, audit, and run QEMU scenarios
 //!   (default: all scenarios supported by the selected architecture).
+//! - `verify fast|qemu|full`: the tiers CI runs. `fast` is fmt, clippy
+//!   (all targets/features) and host unit tests; `qemu` is the abort audit
+//!   plus every QEMU scenario on both architectures; `full` is both.
+//!   `verify` always covers both architectures and rejects `--arch`.
 //!
-//! All commands accept `--arch i686` after the command (default: x86_64).
+//! All commands except `verify` accept `--arch i686` after the command
+//! (default: x86_64).
 
 mod audit;
 mod elf;
@@ -127,6 +132,114 @@ fn build_payload(root: &Path, arch: Arch) -> PathBuf {
 fn lint_firmware(root: &Path, arch: Arch) {
     let mut cargo = firmware_cargo(root, arch, "clippy", "target/xtask-clippy");
     run(cargo.args(["--workspace", "--", "--no-deps", "-D", "warnings"]));
+}
+
+/// `cargo ...` at the workspace root, for the host-side verify tiers.
+fn host_cargo(root: &Path) -> Command {
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(root);
+    cargo
+}
+
+fn verify_fast(root: &Path) {
+    println!("==> verify fast: fmt");
+    run(host_cargo(root).args(["fmt", "--all", "--check"]));
+    run(host_cargo(root).args([
+        "fmt",
+        "--manifest-path",
+        "xtask/Cargo.toml",
+        "--",
+        "--check",
+    ]));
+
+    println!("==> verify fast: clippy (x86_64, ext4 feature, host tests, xtask, i686)");
+    run(host_cargo(root).args([
+        "clippy",
+        "--workspace",
+        "--target",
+        "x86_64-unknown-none",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    run(host_cargo(root).args([
+        "clippy",
+        "--workspace",
+        "--target",
+        "x86_64-unknown-none",
+        "--features",
+        "crabios-core/ext4",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    run(host_cargo(root).args([
+        "clippy",
+        "-p",
+        "crabios-core",
+        "--tests",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    run(host_cargo(root).args([
+        "clippy",
+        "--manifest-path",
+        "xtask/Cargo.toml",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    lint_firmware(root, Arch::I686);
+
+    println!("==> verify fast: unit tests");
+    run(host_cargo(root).args([
+        "test",
+        "-p",
+        "crabios-core",
+        "--lib",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+    ]));
+    run(host_cargo(root).args([
+        "test",
+        "-p",
+        "crabios-coreboot",
+        "--lib",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+    ]));
+    run(host_cargo(root).args(["test", "--manifest-path", "xtask/Cargo.toml"]));
+}
+
+fn test_qemu(root: &Path, arch: Arch, selected: &[&str]) {
+    for name in selected {
+        assert!(
+            arch.scenarios().contains(name),
+            "scenario {name:?} not supported for this build; expected one of {:?}",
+            arch.scenarios()
+        );
+    }
+    let elf = build_payload(root, arch);
+    audit(root, &elf, arch);
+    let roms = pack_roms(root, &elf, arch);
+    for name in selected {
+        scenario(root, &roms, name, arch);
+    }
+    println!(
+        "==> SUCCESS: QEMU scenarios passed ({}): {}",
+        arch.name(),
+        selected.join(", ")
+    );
+}
+
+fn verify_qemu(root: &Path) {
+    for arch in [Arch::X86_64, Arch::I686] {
+        test_qemu(root, arch, arch.scenarios());
+    }
 }
 
 fn audit(root: &Path, elf: &Path, arch: Arch) {
@@ -344,14 +457,17 @@ fn main() {
     let mut args = args.iter().map(String::as_str);
     let cmd = args.next().unwrap_or("test-qemu");
     let mut args = args.peekable();
-    let arch = if args.next_if_eq(&"--arch").is_some() {
-        match args.next() {
-            Some("i686") => Arch::I686,
-            Some("x86_64") => Arch::X86_64,
-            _ => panic!("expected --arch i686 or --arch x86_64"),
-        }
+    let (arch, arch_explicit) = if args.next_if_eq(&"--arch").is_some() {
+        (
+            match args.next() {
+                Some("i686") => Arch::I686,
+                Some("x86_64") => Arch::X86_64,
+                _ => panic!("expected --arch i686 or --arch x86_64"),
+            },
+            true,
+        )
     } else {
-        Arch::X86_64
+        (Arch::X86_64, false)
     };
     match cmd {
         "clippy" => {
@@ -375,26 +491,42 @@ fn main() {
             } else {
                 arch.scenarios().to_vec()
             };
-            for name in &selected {
-                assert!(
-                    arch.scenarios().contains(name),
-                    "scenario {name:?} not supported for this build; expected one of {:?}",
-                    arch.scenarios()
-                );
-            }
-            let elf = build_payload(&root, arch);
-            audit(&root, &elf, arch);
-            let roms = pack_roms(&root, &elf, arch);
-            for name in &selected {
-                scenario(&root, &roms, name, arch);
-            }
-            println!(
-                "==> SUCCESS: QEMU scenarios passed: {}",
-                selected.join(", ")
+            test_qemu(&root, arch, &selected);
+        }
+        "verify" => {
+            assert!(
+                !arch_explicit,
+                "verify runs both architectures; drop --arch"
             );
+            match args.next() {
+                Some("fast") => {
+                    assert!(
+                        args.next().is_none(),
+                        "unexpected arguments for verify fast"
+                    );
+                    verify_fast(&root);
+                }
+                Some("qemu") => {
+                    assert!(
+                        args.next().is_none(),
+                        "unexpected arguments for verify qemu"
+                    );
+                    verify_qemu(&root);
+                }
+                Some("full") => {
+                    assert!(
+                        args.next().is_none(),
+                        "unexpected arguments for verify full"
+                    );
+                    verify_fast(&root);
+                    verify_qemu(&root);
+                }
+                other => panic!("expected verify tier fast, qemu or full, got {other:?}"),
+            }
+            println!("==> SUCCESS: verify passed");
         }
-        other => {
-            panic!("unknown xtask command: {other} (expected build, audit, clippy or test-qemu)")
-        }
+        other => panic!(
+            "unknown xtask command: {other} (expected build, audit, clippy, test-qemu or verify)"
+        ),
     }
 }

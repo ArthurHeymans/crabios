@@ -50,7 +50,15 @@ The BIOS runtime is **not** abort-free. The remaining sites are almost all in th
 
 ### Build and Test
 
-Run `cargo xtask` commands from the repository root.
+Run `cargo xtask` commands from the repository root. The verification tiers
+CI runs are `verify fast` (fmt, clippy, unit tests), `verify qemu` (abort
+audit + all QEMU scenarios on both architectures), and `verify full` (both):
+
+```bash
+cargo xtask verify fast
+cargo xtask verify qemu
+cargo xtask verify full
+```
 
 ```bash
 # Build the payload, run the abort audit, pack it into the QEMU Q35 coreboot
@@ -69,11 +77,6 @@ cargo xtask build --arch i686
 # Run all i686 scenarios without long mode, and lint the i686 build
 cargo xtask test-qemu --arch i686
 cargo xtask clippy --arch i686
-
-# Host unit tests
-cargo test -p crabios-core --lib --target x86_64-unknown-linux-gnu
-cargo test -p crabios-coreboot --lib --target x86_64-unknown-linux-gnu
-cargo test --manifest-path xtask/Cargo.toml
 ```
 
 The QEMU scenarios are:

@@ -16,23 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Check formatting
-        run: |
-          cargo fmt --all --check
-          cargo fmt --manifest-path xtask/Cargo.toml -- --check
-
-  clippy:
-    name: Clippy
+  verify-fast:
+    name: Verify fast (fmt, clippy, unit tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -41,37 +26,13 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-      - name: Run Clippy (firmware + xtask)
-        run: |
-          cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
-          cargo clippy --workspace --target x86_64-unknown-none \
-            --features crabios-core/ext4 -- -D warnings
-          cargo clippy -p crabios-core --tests \
-            --target x86_64-unknown-linux-gnu -- -D warnings
-          cargo clippy --manifest-path xtask/Cargo.toml --all-targets \
-            -- -D warnings
-          cargo xtask clippy --arch i686
+      - name: Run fast verification tier
+        run: cargo xtask verify fast
 
-  unit-tests:
-    name: Unit tests
+  verify-qemu:
+    name: Verify qemu (abort audit & QEMU scenarios, both architectures)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Run firmware and xtask unit tests
-        run: |
-          cargo test -p crabios-core --lib --target x86_64-unknown-linux-gnu
-          cargo test -p crabios-coreboot --lib --target x86_64-unknown-linux-gnu
-          cargo test --manifest-path xtask/Cargo.toml
-
-  qemu-and-panic-audit:
-    name: Abort audit & QEMU Q35 + coreboot scenarios
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -83,7 +44,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 zstd coreboot-utils binutils \
             dosfstools mtools syslinux syslinux-common
-      - name: Audit and test the x86-64 payload
-        run: cargo xtask test-qemu
-      - name: Audit and test the i686 payload on a CPU without long mode
-        run: cargo xtask test-qemu --arch i686
+      - name: Run QEMU verification tier
+        run: cargo xtask verify qemu
