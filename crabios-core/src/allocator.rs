@@ -27,25 +27,58 @@ const POOL_PAGES: usize = (PAGE_POOL_SIZE / PAGE_SIZE) as usize;
 const BITMAP_WORDS: usize = POOL_PAGES.div_ceil(64);
 
 /// First-fit page allocator over a fixed pool, one bit per page.
-pub struct PagePool {
-    base: u64,
+///
+/// Typestate: a fresh pool is [`Uninitialized`] and the only transition is
+/// [`PagePool<Uninitialized>::init`], which consumes it and yields a
+/// [`Ready`] pool. Allocation/freeing exist only on `Ready`, so there is no
+/// `base == 0` sentinel state to guard against at runtime.
+pub struct PagePool<S = Ready> {
+    state: S,
     /// Bit set = page allocated.
     used: [u64; BITMAP_WORDS],
 }
 
-impl PagePool {
-    pub const fn empty() -> Self {
+/// Pool created but not yet placed at a physical base address.
+pub struct Uninitialized;
+
+/// Pool placed at its (nonzero, page-aligned) physical base.
+pub struct Ready {
+    base: u64,
+}
+
+impl PagePool<Uninitialized> {
+    pub const fn new() -> Self {
         Self {
-            base: 0,
+            state: Uninitialized,
             used: [0; BITMAP_WORDS],
         }
     }
 
-    pub fn init(&mut self, base: u64) {
-        self.base = base;
-        self.used = [0; BITMAP_WORDS];
+    /// Place the pool at `base` (must be nonzero and page-aligned).
+    ///
+    /// # Panics
+    /// Panics if `base` is zero or misaligned: this transition is the
+    /// one place the invariant can be enforced, and silently accepting a
+    /// bad base would let the pool hand out page zero in release builds.
+    pub fn init(self, base: u64) -> PagePool<Ready> {
+        assert!(
+            base != 0 && base.is_multiple_of(PAGE_SIZE),
+            "page pool base must be nonzero and page-aligned"
+        );
+        PagePool {
+            state: Ready { base },
+            used: [0; BITMAP_WORDS],
+        }
     }
+}
 
+impl Default for PagePool<Uninitialized> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PagePool<Ready> {
     fn is_used(&self, page: usize) -> bool {
         self.used
             .get(page / 64)
@@ -71,7 +104,7 @@ impl PagePool {
     /// Allocate `pages` contiguous pages whose physical range lies within
     /// `range` and starts on an `align` boundary.
     pub fn alloc(&mut self, pages: u64, range: RangeInclusive<u64>, align: u64) -> Option<u64> {
-        if pages == 0 || self.base == 0 || pages > POOL_PAGES as u64 {
+        if pages == 0 || pages > POOL_PAGES as u64 {
             return None;
         }
         let count = pages as usize;
@@ -80,10 +113,11 @@ impl PagePool {
             return None;
         }
         let bytes = pages * PAGE_SIZE;
+        let base = self.state.base;
 
         let mut page = 0usize;
         while page + count <= POOL_PAGES {
-            let addr = self.base + page as u64 * PAGE_SIZE;
+            let addr = base + page as u64 * PAGE_SIZE;
             let aligned = addr.checked_next_multiple_of(align)?;
             if aligned != addr {
                 page += ((aligned - addr) / PAGE_SIZE) as usize;
@@ -110,10 +144,11 @@ impl PagePool {
     /// Free `pages` pages at `address`. Returns `false` (and changes nothing)
     /// unless the whole range is currently allocated from this pool.
     pub fn free(&mut self, address: u64, pages: u64) -> bool {
-        if pages == 0 || address < self.base || !(address - self.base).is_multiple_of(PAGE_SIZE) {
+        let base = self.state.base;
+        if pages == 0 || address < base || !(address - base).is_multiple_of(PAGE_SIZE) {
             return false;
         }
-        let first = ((address - self.base) / PAGE_SIZE) as usize;
+        let first = ((address - base) / PAGE_SIZE) as usize;
         let count = pages as usize;
         if first.checked_add(count).is_none_or(|end| end > POOL_PAGES)
             || (first..first + count).any(|p| !self.is_used(p))
@@ -126,7 +161,17 @@ impl PagePool {
 }
 
 struct BiosPageAllocator {
-    pool: Mutex<PagePool>,
+    /// Assigned once by [`init`] (before registration with
+    /// `crabefi-drivers`); the trait methods report failure rather than
+    /// panicking if called before that, which cannot happen in practice
+    /// because registration itself happens in `init`.
+    pool: spin::Once<Mutex<PagePool<Ready>>>,
+}
+
+impl BiosPageAllocator {
+    fn pool(&self) -> Option<&Mutex<PagePool<Ready>>> {
+        self.pool.get()
+    }
 }
 
 // SAFETY: allocations come from a nonzero, identity-mapped pool of RAM that
@@ -135,7 +180,7 @@ struct BiosPageAllocator {
 // honours the requested size, alignment and range.
 unsafe impl PageAllocator for BiosPageAllocator {
     fn allocate_pages(&self, pages: u64, max_address: u64) -> Option<u64> {
-        self.pool.lock().alloc(pages, 0..=max_address, PAGE_SIZE)
+        self.pool()?.lock().alloc(pages, 0..=max_address, PAGE_SIZE)
     }
 
     fn allocate_pages_in_range(
@@ -144,16 +189,19 @@ unsafe impl PageAllocator for BiosPageAllocator {
         range: RangeInclusive<u64>,
         align: u64,
     ) -> Option<u64> {
-        self.pool.lock().alloc(pages, range, align)
+        self.pool()?.lock().alloc(pages, range, align)
     }
 
     unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
-        self.pool.lock().free(address, pages)
+        match self.pool() {
+            Some(pool) => pool.lock().free(address, pages),
+            None => false,
+        }
     }
 }
 
 static BIOS_PAGE_ALLOCATOR: BiosPageAllocator = BiosPageAllocator {
-    pool: Mutex::new(PagePool::empty()),
+    pool: spin::Once::new(),
 };
 
 /// Initialize the reserved BIOS heap and DMA page pool at `pool_base`
@@ -168,10 +216,9 @@ pub fn init(pool_base: u64) {
         GLOBAL_HEAP.lock().init(pool_base as *mut u8, HEAP_SIZE);
     }
 
-    BIOS_PAGE_ALLOCATOR
-        .pool
-        .lock()
-        .init(pool_base + HEAP_SIZE as u64);
+    BIOS_PAGE_ALLOCATOR.pool.call_once(|| {
+        Mutex::new(PagePool::<Uninitialized>::new().init(pool_base + HEAP_SIZE as u64))
+    });
 
     if !crabefi_drivers::dma::set_page_allocator(&BIOS_PAGE_ALLOCATOR) {
         log::warn!("A DMA page allocator was already registered; keeping it");
@@ -184,10 +231,8 @@ mod tests {
 
     const BASE: u64 = 0x1000_0000;
 
-    fn pool() -> PagePool {
-        let mut p = PagePool::empty();
-        p.init(BASE);
-        p
+    fn pool() -> PagePool<Ready> {
+        PagePool::<Uninitialized>::new().init(BASE)
     }
 
     #[test]
