@@ -97,6 +97,9 @@ impl PagePool<Ready> {
         }
     }
 
+    // Host-test-only accounting view (model tests); not used by the
+    // firmware allocation paths.
+    #[cfg(test)]
     pub fn free_pages(&self) -> usize {
         (0..POOL_PAGES).filter(|&p| !self.is_used(p)).count()
     }

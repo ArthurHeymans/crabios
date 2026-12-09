@@ -12,7 +12,7 @@ use core::panic::PanicInfo;
 
 use crabefi_drivers::arch::x86::io;
 use crabefi_drivers::drivers::serial;
-use crabios_core::{Console, PlatformConfig, ResetHandler, SerialConfig};
+use crabios_core::{Config, Console, PhysRange, Platform, ResetHandler, SerialConfig, TimeSource};
 use crabios_coreboot::tables;
 
 unsafe extern "C" {
@@ -71,7 +71,7 @@ impl ResetHandler for ChipsetReset {
             io::outb(0xCF9, 0x06);
             io::outb(0x64, 0xFE);
         }
-        crabios_core::cpu::halt_forever()
+        crabios_core::halt_forever()
     }
 }
 
@@ -86,13 +86,28 @@ const DEFAULT_SERIAL: SerialConfig = SerialConfig {
     input_hertz: 0,
 };
 
+/// Log an init-stage failure and stop. Policy lives here, at the payload
+/// edge: `crabios-core` returns the error instead of halting. Goes through
+/// the serial driver, which the console stage registers first; the one
+/// failure with no channel (an invalid configured console) is inherently
+/// silent — no fallback pokes at assumed hardware.
+fn fatal<E: core::fmt::Debug>(error: E) -> ! {
+    let _ = writeln!(SerialWriter, "\n[crabios init failed] {error:?}");
+    crabios_core::halt_forever()
+}
+
+fn unwrap_stage<T, E: core::fmt::Debug>(stage: Result<T, E>) -> T {
+    match stage {
+        Ok(value) => value,
+        Err(error) => fatal(error),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
 
-    // `init_platform` initializes the console and timer, then logs (and
-    // halts) if the memory map turns out to be unusable.
     // SAFETY: coreboot supplied the table pointer and referenced tables in
     // identity-mapped memory; the fallback scan uses fixed BIOS locations.
     let cb = unsafe { tables::parse_tables(coreboot_table_hint as u64) };
@@ -103,29 +118,31 @@ pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
 
     let fw_start = (&raw const __firmware_start) as u64;
     let fw_end = (&raw const __firmware_end) as u64;
+    let windows = [PhysRange::new(fw_start, fw_end).expect("linker firmware range")];
 
-    let mut no_platform_blocks: [&mut dyn crabios_core::BlockDevice; 0] = [];
-    let config = PlatformConfig {
-        memory_map: cb.memory_map.as_slice(),
-        timer: None,
-        console: Console::Uart(cb.serial.unwrap_or(DEFAULT_SERIAL)),
-        firmware_region: (fw_start, fw_end),
-        #[cfg(target_arch = "x86_64")]
-        pml4_phys: (&raw const PML4) as u64,
+    let ready = unwrap_stage(
+        Platform::new(cb.memory_map.as_slice(), &windows)
+            .console(Console::Uart(cb.serial.unwrap_or(DEFAULT_SERIAL))),
+    );
+    let plan = unwrap_stage(ready.plan(Config {
+        time: TimeSource::CalibrateTsc,
         framebuffer: cb.framebuffer,
         pci_ecam_regions: &ecam,
-        block_devices: &mut no_platform_blocks,
+        block_devices: &mut [],
+        legacy_region: None,
+        reset: &RESET,
         acpi_rsdp: cb.acpi_rsdp,
         smbios_entry: cb.smbios_entry,
-        legacy_region: None,
-        reset: Some(&RESET),
         #[cfg(target_arch = "x86_64")]
-        native_boot: Some(crabios_core::NativeBootConfig {
-            try_before_mbr: true,
-        }),
-    };
-
-    crabios_core::init_platform(config)
+        pml4_phys: (&raw const PML4) as u64,
+        // `try_native_boot` exists when crabios-core is built with
+        // its default `native-boot` feature (always for this
+        // crate) on x86_64; key on arch alone, as before.
+        #[cfg(target_arch = "x86_64")]
+        try_native_boot: true,
+    }));
+    let bios = unwrap_stage(plan.install());
+    bios.boot()
 }
 
 /// Only reachable in builds without `-C panic=immediate-abort` (e.g. a plain
@@ -134,5 +151,5 @@ pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     let _ = writeln!(SerialWriter, "\n[crabios PANIC] {}", info);
-    crabios_core::cpu::halt_forever()
+    crabios_core::halt_forever()
 }

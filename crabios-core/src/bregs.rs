@@ -81,6 +81,9 @@ macro_rules! reg16 {
     };
 }
 
+// Register accessors are a complete shim-ABI surface: firmware handlers
+// use the subset their services need, host tests exercise the rest.
+#[allow(dead_code)]
 impl Bregs {
     reg8!(al, ah, set_al, set_ah, eax);
     reg8!(bl, bh, set_bl, set_bh, ebx);
