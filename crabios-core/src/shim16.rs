@@ -50,9 +50,41 @@ pub struct ShimHeader {
     pub boot_16_entry: u16,
 }
 
-const _: () = assert!(core::mem::offset_of!(ShimHeader, idt_limit) == 0x1E);
-const _: () = assert!(core::mem::offset_of!(ShimHeader, entry_int08) == 0x28);
-const _: () = assert!(core::mem::offset_of!(ShimHeader, boot_16_entry) == 0x46);
+#[allow(non_upper_case_globals)]
+mod layout {
+    use super::{Bregs, ShimHeader};
+    use core::mem::offset_of;
+
+    include!(concat!(env!("OUT_DIR"), "/offsets.rs"));
+
+    const _: () = {
+        assert!(size_of::<Bregs>() == BR_SIZE);
+        assert!(offset_of!(Bregs, a20) == BR_A20);
+        assert!(offset_of!(Bregs, resume) == BR_RESUME);
+        assert!(offset_of!(ShimHeader, cr3) == hdr_cr3);
+        assert!(offset_of!(ShimHeader, dispatch_fn) == hdr_dispatch_fn);
+        assert!(offset_of!(ShimHeader, stack_top) == hdr_stack_top);
+        assert!(offset_of!(ShimHeader, idt_limit) == hdr_idtr);
+        assert!(offset_of!(ShimHeader, idt_base) == hdr_idtr + 2);
+        assert!(offset_of!(ShimHeader, boot_16_entry) == hdr_boot16);
+    };
+
+    macro_rules! check_entries {
+        ($($entry:ident => $symbol:ident),* $(,)?) => {
+            $(const _: () = assert!(offset_of!(ShimHeader, $entry) == $symbol);)*
+        };
+    }
+    check_entries! {
+        entry_int08 => hdr_int08, entry_int09 => hdr_int09,
+        entry_int10 => hdr_int10, entry_int11 => hdr_int11,
+        entry_int12 => hdr_int12, entry_int13 => hdr_int13,
+        entry_int15 => hdr_int15, entry_int16 => hdr_int16,
+        entry_int19 => hdr_int19, entry_int1a => hdr_int1a,
+        entry_iret => hdr_iret, entry_irq_master => hdr_irq_master,
+        entry_irq7 => hdr_irq7, entry_irq_slave => hdr_irq_slave,
+        entry_irq15 => hdr_irq15,
+    }
+}
 
 /// Static data placed after the shim in the F-segment.
 #[derive(Clone, Copy, Debug, Default)]

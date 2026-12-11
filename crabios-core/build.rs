@@ -44,6 +44,28 @@ fn main() {
         .expect("failed to run GNU ld");
     assert!(status.success(), "ld failed on shim16.o");
 
+    // Check Rust against the linked addresses, not another list of offsets.
+    let symbols = Command::new("objdump")
+        .arg("-t")
+        .arg(&shim_elf)
+        .output()
+        .unwrap();
+    assert!(symbols.status.success(), "objdump failed on shim16.elf");
+    let mut offsets = String::new();
+    for line in std::str::from_utf8(&symbols.stdout).unwrap().lines() {
+        let mut fields = line.split_whitespace();
+        let Some(address) = fields.next() else {
+            continue;
+        };
+        let Some(name) = fields.next_back() else {
+            continue;
+        };
+        if name.starts_with("hdr_") || name.starts_with("BR_") {
+            offsets.push_str(&format!("const {name}: usize = 0x{address};\n"));
+        }
+    }
+    std::fs::write(out_dir.join("offsets.rs"), offsets).unwrap();
+
     let status = Command::new("objcopy")
         .args(["-O", "binary"])
         .arg(&shim_elf)
