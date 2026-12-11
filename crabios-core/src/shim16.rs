@@ -133,6 +133,13 @@ impl FsegWriter {
 /// Restore write protection on both successful installation and early return.
 struct WritableFseg<'a>(&'a dyn LegacyRegion);
 
+impl<'a> WritableFseg<'a> {
+    fn unlock(region: &'a dyn LegacyRegion) -> Self {
+        region.make_fseg_writable();
+        Self(region)
+    }
+}
+
 impl Drop for WritableFseg<'_> {
     fn drop(&mut self) {
         self.0.make_fseg_read_only();
@@ -206,8 +213,7 @@ pub fn install(
         return Err(InstallError::TooLarge);
     }
 
-    legacy_region.make_fseg_writable();
-    let _writable = WritableFseg(legacy_region);
+    let _writable = WritableFseg::unlock(legacy_region);
 
     let (idt_limit, idt_base) = crate::cpu::idt_pointer();
     let stack_top =

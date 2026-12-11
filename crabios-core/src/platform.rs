@@ -33,8 +33,15 @@ pub trait LegacyRegion {
 /// Default adapter for embedders without their own chipset driver.
 pub(crate) struct IntelPam;
 
+/// PAM0 bits 5:4 route F-segment reads and writes to DRAM.
+#[repr(u8)]
+enum PamMode {
+    ReadOnly = 0x10,
+    ReadWrite = 0x30,
+}
+
 impl IntelPam {
-    fn set_mode(&self, mode: u8) {
+    fn set_mode(&self, mode: PamMode) {
         use crabefi_drivers::drivers::pci::{self, PciAddress};
 
         let bridge = PciAddress::new(0, 0, 0, 0);
@@ -44,17 +51,17 @@ impl IntelPam {
             _ => return,         // Assume the embedder already routed the F-segment to RAM.
         };
         let val = pci::read_config_u8(bridge, pam0);
-        pci::write_config_u8(bridge, pam0, (val & !0x30) | mode);
+        pci::write_config_u8(bridge, pam0, (val & !0x30) | mode as u8);
     }
 }
 
 impl LegacyRegion for IntelPam {
     fn make_fseg_writable(&self) {
-        self.set_mode(0x30);
+        self.set_mode(PamMode::ReadWrite);
     }
 
     fn make_fseg_read_only(&self) {
-        self.set_mode(0x10);
+        self.set_mode(PamMode::ReadOnly);
     }
 }
 
