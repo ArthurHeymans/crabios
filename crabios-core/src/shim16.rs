@@ -67,9 +67,6 @@ pub struct FsegData {
 pub enum InstallError {
     /// The shim does not fit into the F-segment.
     TooLarge,
-    /// The PML4 is above 4 GiB and unreachable from the 32-bit trampoline.
-    #[cfg(target_arch = "x86_64")]
-    Pml4Above4G,
     /// Data written to `0xF0000` did not read back: the F-segment is not
     /// writable RAM on this platform (provide a [`LegacyRegion`]).
     FsegNotWritable,
@@ -186,10 +183,6 @@ pub fn install(
 ) -> Result<(ShimHeader, FsegData), InstallError> {
     if SHIM16_BIN.len() > FSEG_SIZE / 2 {
         return Err(InstallError::TooLarge);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if pml4_phys > u32::MAX as u64 {
-        return Err(InstallError::Pml4Above4G);
     }
 
     match legacy_region {
