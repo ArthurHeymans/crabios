@@ -151,6 +151,21 @@ fn rsdp_in_area(base: u64, size: u32) -> Option<u64> {
         .find(|&a| read_at::<[u8; 8]>(a).is_some_and(|sig| &sig == b"RSD PTR "))
 }
 
+/// MCFG gives the base for bus zero. The PCI driver indexes from bus_start.
+fn ecam_base(bus_zero: u64, bus_start: u8) -> Option<u64> {
+    bus_zero.checked_add(u64::from(bus_start) << 20)
+}
+
+fn mcfg_region(e: [u8; 16]) -> Option<PciEcamRegion> {
+    let bus_zero = u64::from_le_bytes(e[..8].try_into().ok()?);
+    Some(PciEcamRegion {
+        base: ecam_base(bus_zero, e[10])?,
+        segment: u16::from_le_bytes([e[8], e[9]]),
+        bus_start: e[10],
+        bus_end: e[11],
+    })
+}
+
 /// PCIe ECAM regions from the ACPI MCFG table.
 ///
 /// # Safety
@@ -206,11 +221,8 @@ pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, MAX_ECAM_REGIONS> {
             let Some(e) = read_at::<[u8; 16]>(entry) else {
                 break;
             };
-            let region = PciEcamRegion {
-                base: u64::from_le_bytes(e[0..8].try_into().unwrap_or_default()),
-                segment: u16::from_le_bytes([e[8], e[9]]),
-                bus_start: e[10],
-                bus_end: e[11],
+            let Some(region) = mcfg_region(e) else {
+                continue;
             };
             if region
                 .byte_len()
@@ -408,6 +420,12 @@ pub unsafe fn parse_tables<const N: usize>(hint: u64) -> CorebootTables<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonzero_bus_start() {
+        assert_eq!(ecam_base(0xb000_0000, 0x40), Some(0xb400_0000));
+        assert_eq!(ecam_base(0xffff_ffff_fff0_0000, 1), None);
+    }
 
     #[test]
     fn inclusive_address_space_limits() {
