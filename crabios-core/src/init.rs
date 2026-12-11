@@ -453,7 +453,7 @@ impl<'a> BootPlan<'a> {
         if self.cfg.try_native_boot {
             crate::linux_boot::try_discover_and_boot(
                 self.cfg.acpi_rsdp,
-                self.cfg.framebuffer.as_ref(),
+                bios::display::framebuffer().as_ref(),
             );
         }
 
