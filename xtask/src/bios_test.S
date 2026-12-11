@@ -338,6 +338,17 @@ test_smbios:
 /* ---- EDD: AH=41h + AH=48h -------------------------------------------- */
 test_edd:
     movw $name_edd, %si
+    /* Invalid EDD signature: AH=01 must report the previous error. */
+    movb boot_drive, %dl
+    xorw %bx, %bx
+    movb $0x41, %ah
+    int $0x13
+    jnc fail
+    movb $0x01, %ah
+    int $0x13
+    jnc fail
+    cmpb $0x01, %ah
+    jne fail
     movb $0x41, %ah
     movw $0x55AA, %bx
     movb boot_drive, %dl
