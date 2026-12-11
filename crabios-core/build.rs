@@ -2,6 +2,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "src/gdt.rs"]
+mod gdt;
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -19,7 +22,11 @@ fn main() {
         Ok("x86") => ("--32", "elf_i386", "RUST64=0"),
         _ => panic!("crabios requires an x86 or x86_64 target"),
     };
+    println!("cargo:rerun-if-changed=src/gdt.rs");
+    let bytes: Vec<_> = gdt::GDT.into_iter().flat_map(u64::to_le_bytes).collect();
+    std::fs::write(out_dir.join("gdt.bin"), bytes).unwrap();
     let status = Command::new("as")
+        .current_dir(&out_dir)
         .args([as_flag, "--defsym", rust64, "-o"])
         .arg(&shim_obj)
         .arg(&shim_src)

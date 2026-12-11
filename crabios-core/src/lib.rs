@@ -29,6 +29,7 @@ pub(crate) mod bregs;
 #[cfg_attr(target_arch = "x86", path = "cpu32.rs")]
 pub(crate) mod cpu;
 pub(crate) mod dispatch;
+mod gdt;
 pub(crate) mod init;
 #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
 pub(crate) mod linux_boot;
