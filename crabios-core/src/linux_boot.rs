@@ -178,6 +178,35 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
 
 static BIOS_LINUX_MEMORY: BiosLinuxMemoryBackend = BiosLinuxMemoryBackend;
 
+#[cfg(test)]
+#[test]
+fn native_map_preserves_splits_or_rejects_the_whole_map() {
+    use crate::platform::PhysRange;
+
+    // Each island of reserved memory splits the surrounding RAM in two.
+    let mut platform = [MemoryRegion {
+        base: 0,
+        size: 256 * PAGE_SIZE,
+        region_type: RegionType::Ram,
+    }; e820::MAX_PLATFORM_REGIONS];
+    for (i, region) in platform.iter_mut().skip(1).enumerate() {
+        region.base = (2 * i as u64 + 1) * PAGE_SIZE;
+        region.size = PAGE_SIZE;
+        region.region_type = RegionType::Reserved;
+    }
+    let mut params = BootParams::new();
+    let map = e820::build(&platform, &[]).unwrap();
+    e820::install(map, &[]);
+    assert_eq!(BIOS_LINUX_MEMORY.populate_e820(&mut params).unwrap(), 127);
+    let extra = PhysRange::new(129 * PAGE_SIZE, 130 * PAGE_SIZE).unwrap();
+    let map = e820::build(&platform, &[extra]).unwrap();
+    e820::install(map, &[]);
+    assert!(matches!(
+        BIOS_LINUX_MEMORY.populate_e820(&mut params),
+        Err(E820MapError::TooManyEntries)
+    ));
+}
+
 /// `path` from a boot entry made relative to the filesystem root and
 /// prefixed with `prefix` (e.g. `boot/` when scanning an ext4 root volume).
 fn boot_path(prefix: &str, path: &str) -> Option<String<128>> {
