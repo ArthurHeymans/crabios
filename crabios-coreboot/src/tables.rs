@@ -135,17 +135,10 @@ fn addressable(base: u64, size: u64) -> bool {
     addressable_under(base, size, usize::MAX as u64)
 }
 
-fn root_sdt(rsdp: &[u8; 36], max_addr: u64) -> (u64, usize) {
-    let xsdt = u64::from_le_bytes(rsdp[24..32].try_into().unwrap_or_default());
-    if rsdp[15] >= 2 && xsdt != 0 && addressable_under(xsdt, 36, max_addr) {
-        (xsdt, 8)
-    } else {
-        (
-            u64::from(u32::from_le_bytes(
-                rsdp[16..20].try_into().unwrap_or_default(),
-            )),
-            4,
-        )
+fn root_sdt(rsdt: u32, xsdt: Option<u64>, max_addr: u64) -> (u64, usize) {
+    match xsdt {
+        Some(addr) if addr != 0 && addressable_under(addr, 36, max_addr) => (addr, 8),
+        _ => (u64::from(rsdt), 4),
     }
 }
 
@@ -168,7 +161,10 @@ pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
     if &rsdp_bytes[..8] != b"RSD PTR " {
         return out;
     }
-    let (sdt, entry_size) = root_sdt(&rsdp_bytes, usize::MAX as u64);
+    let rsdt = u32::from_le_bytes(rsdp_bytes[16..20].try_into().unwrap_or_default());
+    let xsdt = (rsdp_bytes[15] >= 2)
+        .then(|| u64::from_le_bytes(rsdp_bytes[24..32].try_into().unwrap_or_default()));
+    let (sdt, entry_size) = root_sdt(rsdt, xsdt, usize::MAX as u64);
     if sdt == 0 {
         return out;
     }
@@ -420,38 +416,8 @@ mod tests {
 
     #[test]
     fn high_xsdt_falls_back_to_rsdt_on_i686() {
-        let mut rsdp = [0; 36];
-        rsdp[15] = 2;
-        rsdp[16..20].copy_from_slice(&0x1000u32.to_le_bytes());
-        rsdp[24..32].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
-        assert_eq!(root_sdt(&rsdp, u64::from(u32::MAX)), (0x1000, 4));
-        assert_eq!(root_sdt(&rsdp, u64::MAX), (0x1_0000_1000, 8));
-    }
-
-    #[test]
-    fn mcfg_parser_reads_complete_entries() {
-        let mut mcfg = [0u8; 61];
-        mcfg[..4].copy_from_slice(b"MCFG");
-        mcfg[4..8].copy_from_slice(&61u32.to_le_bytes());
-        mcfg[44..52].copy_from_slice(&0xb000_0000u64.to_le_bytes());
-        mcfg[55] = 127;
-        let mut xsdt = [0u8; 44];
-        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
-        xsdt[36..44].copy_from_slice(&(mcfg.as_ptr() as u64).to_le_bytes());
-        let mut rsdp = [0u8; 36];
-        rsdp[..8].copy_from_slice(b"RSD PTR ");
-        rsdp[15] = 2;
-        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
-        // SAFETY: all table pointers refer to the live arrays above.
-        let regions = unsafe { mcfg_regions(rsdp.as_ptr() as u64) };
-        assert_eq!(
-            regions.as_slice(),
-            &[PciEcamRegion {
-                base: 0xb000_0000,
-                segment: 0,
-                bus_start: 0,
-                bus_end: 127
-            }]
-        );
+        let high = Some(0x1_0000_1000);
+        assert_eq!(root_sdt(0x1000, high, u64::from(u32::MAX)), (0x1000, 4));
+        assert_eq!(root_sdt(0x1000, high, u64::MAX), (0x1_0000_1000, 8));
     }
 }

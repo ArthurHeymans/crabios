@@ -329,6 +329,9 @@ fn bios_markers(fb: bool) -> Vec<String> {
     ];
     names.push(if fb { "VBE" } else { "VGA" });
     let mut m: Vec<String> = names.iter().map(|n| format!("[T] {n} OK")).collect();
+    // The Q35 firmware supplies one MCFG allocation. Legacy PCI fallback
+    // would otherwise let the disk tests pass even with a broken parser.
+    m.push("PCI: using 1 ECAM allocation(s)".into());
     if !fb {
         m.push("[T] VBE NONE".into());
     }
