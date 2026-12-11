@@ -242,7 +242,7 @@ pub fn handle(regs: &mut Bregs) {
         0x01 => {
             let st = *LAST_STATUS.lock();
             regs.set_al(st);
-            finish(regs, DISK_RET_SUCCESS);
+            finish(regs, st);
         }
         // AH=02h/03h: CHS read/write AL sectors to/from ES:BX.
         0x02 | 0x03 => {
