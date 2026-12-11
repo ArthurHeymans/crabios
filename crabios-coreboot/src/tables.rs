@@ -102,8 +102,10 @@ struct LbFramebuffer {
 }
 
 #[derive(Default)]
-pub struct CorebootTables {
-    pub memory_map: Vec<MemoryRegion, 64>,
+pub struct CorebootTables<const N: usize> {
+    /// Keep the first excess record so planning rejects an oversized map
+    /// after serial registration, even when the UART record comes last.
+    pub memory_map: Vec<MemoryRegion, N>,
     pub framebuffer: Option<FramebufferConfig>,
     pub serial: Option<SerialConfig>,
     pub acpi_rsdp: Option<u64>,
@@ -213,8 +215,10 @@ pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
             if region
                 .byte_len()
                 .is_some_and(|size| addressable(region.base, size))
+                && out.push(region).is_err()
             {
-                let _ = out.push(region);
+                // A partial MCFG would hide buses. Use legacy PCI instead.
+                return Vec::new();
             }
         }
     }
@@ -250,7 +254,7 @@ fn find_header(hint: u64) -> Option<u64> {
 /// # Safety
 /// A nonzero hint and any table pointers must refer to readable memory. The
 /// legacy low-memory locations used by the fallback scan must also be readable.
-pub unsafe fn parse_tables(hint: u64) -> CorebootTables {
+pub unsafe fn parse_tables<const N: usize>(hint: u64) -> CorebootTables<N> {
     let mut out = CorebootTables::default();
     let Some(mut hdr_addr) = find_header(hint) else {
         return out;
@@ -299,7 +303,7 @@ pub unsafe fn parse_tables(hint: u64) -> CorebootTables {
                 LB_TAG_MEMORY => {
                     let mut entry_off = 8usize;
                     let entry_size = core::mem::size_of::<LbMemoryRange>();
-                    while entry_off + entry_size <= rec_size as usize {
+                    while !out.memory_map.is_full() && entry_off + entry_size <= rec_size as usize {
                         let e_bytes = unsafe {
                             core::slice::from_raw_parts(
                                 (cursor + entry_off as u64) as *const u8,

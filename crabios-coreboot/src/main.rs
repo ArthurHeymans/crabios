@@ -110,7 +110,11 @@ pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
 
     // SAFETY: coreboot supplied the table pointer and referenced tables in
     // identity-mapped memory; the fallback scan uses fixed BIOS locations.
-    let cb = unsafe { tables::parse_tables(coreboot_table_hint as u64) };
+    let cb = unsafe {
+        tables::parse_tables::<{ crabios_core::MAX_PLATFORM_REGIONS + 1 }>(
+            coreboot_table_hint as u64,
+        )
+    };
     let ecam = cb
         .acpi_rsdp
         .map(|addr| unsafe { tables::mcfg_regions(addr) })
