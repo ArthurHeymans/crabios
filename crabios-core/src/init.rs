@@ -458,7 +458,7 @@ impl<'a> BootPlan<'a> {
             #[cfg(target_arch = "x86_64")]
             self.cfg.pml4_phys,
             crate::dispatch::crabios_dispatch,
-            self.cfg.legacy_region,
+            self.cfg.legacy_region.unwrap_or(&crate::platform::IntelPam),
             &tables,
         )?;
         bios::int10::set_fseg_data(fseg_data);

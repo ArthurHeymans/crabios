@@ -98,24 +98,13 @@ impl FsegWriter {
     }
 }
 
-/// Built-in F-segment control for chipsets with known PAM registers
-/// (Intel Q35/ICH9 and i440FX, as emulated by QEMU).
-fn builtin_pam(write: bool) {
-    use crabefi_drivers::drivers::pci::{self, PciAddress};
+/// Restore write protection on both successful installation and early return.
+struct WritableFseg<'a>(&'a dyn LegacyRegion);
 
-    let host_bridge = PciAddress::new(0, 0, 0, 0);
-    let vendor = pci::read_config_u16(host_bridge, 0x00);
-    let device = pci::read_config_u16(host_bridge, 0x02);
-    let pam0 = match (vendor, device) {
-        (0x8086, 0x29C0) => 0x90, // Q35 MCH
-        (0x8086, 0x1237) => 0x59, // i440FX PMC
-        _ => return,
-    };
-    // PAM0[5:4] controls 0xF0000..0xFFFFF: 0b11 = read/write DRAM,
-    // 0b01 = read-only DRAM (writes go to ROM and are dropped).
-    let mode = if write { 0x30 } else { 0x10 };
-    let val = pci::read_config_u8(host_bridge, pam0);
-    pci::write_config_u8(host_bridge, pam0, (val & !0x30) | mode);
+impl Drop for WritableFseg<'_> {
+    fn drop(&mut self) {
+        self.0.make_fseg_read_only();
+    }
 }
 
 fn checksum_ok(bytes: &[u8]) -> bool {
@@ -178,17 +167,15 @@ pub struct LegacyTables {
 pub fn install(
     #[cfg(target_arch = "x86_64")] pml4_phys: u64,
     dispatch_fn: extern "C" fn(&mut Bregs),
-    legacy_region: Option<&dyn LegacyRegion>,
+    legacy_region: &dyn LegacyRegion,
     tables: &LegacyTables,
 ) -> Result<(ShimHeader, FsegData), InstallError> {
     if SHIM16_BIN.len() > FSEG_SIZE / 2 {
         return Err(InstallError::TooLarge);
     }
 
-    match legacy_region {
-        Some(region) => region.make_fseg_writable(),
-        None => builtin_pam(true),
-    }
+    legacy_region.make_fseg_writable();
+    let _writable = WritableFseg(legacy_region);
 
     let (idt_limit, idt_base) = crate::cpu::idt_pointer();
     let stack_top =
@@ -200,12 +187,6 @@ pub fn install(
         core::ptr::copy_nonoverlapping(SHIM16_BIN.as_ptr(), FSEG_BASE as *mut u8, SHIM16_BIN.len());
         let fseg = core::slice::from_raw_parts(FSEG_BASE as *const u8, SHIM16_BIN.len());
         if fseg != SHIM16_BIN {
-            // Relock before returning: the embedder may keep running after
-            // an install error, and must not inherit a writable F-segment.
-            match legacy_region {
-                Some(region) => region.make_fseg_read_only(),
-                None => builtin_pam(false),
-            }
             return Err(InstallError::FsegNotWritable);
         }
 
@@ -243,11 +224,6 @@ pub fn install(
             Some(off) => log::info!("SMBIOS entry point copied to {:#x}", FSEG_BASE + off as u64),
             None => log::warn!("SMBIOS entry point at {:#x} is invalid; not exposed", addr),
         }
-    }
-
-    match legacy_region {
-        Some(region) => region.make_fseg_read_only(),
-        None => builtin_pam(false),
     }
 
     Ok((hdr, data))
