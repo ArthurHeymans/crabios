@@ -140,10 +140,7 @@ fn transfer(dir: Dir, dl: u8, lba: u64, count: u16, buf: u64) -> Result<(), (u8,
     if !crate::phys_range_fits(buf, bytes_total) {
         return Err((DISK_RET_EPARAM, 0));
     }
-    if buf
-        .checked_add(bytes_total)
-        .is_none_or(|end| e820::overlaps_crabios(buf, end))
-    {
+    if crate::PhysRange::from_size(buf, bytes_total).is_none_or(e820::overlaps_crabios) {
         return Err((DISK_RET_EPARAM, 0));
     }
 

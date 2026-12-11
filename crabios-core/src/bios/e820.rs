@@ -8,16 +8,9 @@
 
 use crabefi_memmap::{MemoryRegion, RegionType};
 use heapless::Vec;
-use spin::Mutex;
-use zerocopy::little_endian::{U32, U64};
-use zerocopy::{Immutable, IntoBytes, KnownLayout, Unaligned};
+use spin::Once;
 
 use crate::platform::PhysRange;
-
-pub const E820_RAM: u32 = 1;
-pub const E820_RESERVED: u32 = 2;
-pub const E820_ACPI: u32 = 3;
-pub const E820_NVS: u32 = 4;
 
 /// Maximum number of platform regions accepted.
 pub const MAX_PLATFORM_REGIONS: usize = 64;
@@ -26,30 +19,13 @@ pub const MAX_RESERVATIONS: usize = 8;
 /// Maximum number of entries in the resulting map.
 pub const MAX_ENTRIES: usize = 2 * (MAX_PLATFORM_REGIONS + MAX_RESERVATIONS);
 
-/// 20-byte E820 address range descriptor returned by `INT 15h AX=E820h`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoBytes, Immutable, KnownLayout, Unaligned)]
-pub struct E820Entry {
-    pub base: U64,
-    pub length: U64,
-    pub kind: U32,
+pub type E820Map = Vec<MemoryRegion, MAX_ENTRIES>;
+
+pub fn ram(map: &[MemoryRegion]) -> impl DoubleEndedIterator<Item = PhysRange> + '_ {
+    map.iter()
+        .filter(|r| r.region_type == RegionType::Ram)
+        .filter_map(|r| PhysRange::from_size(r.base, r.size))
 }
-
-impl E820Entry {
-    pub const fn new(base: u64, length: u64, kind: u32) -> Self {
-        Self {
-            base: U64::new(base),
-            length: U64::new(length),
-            kind: U32::new(kind),
-        }
-    }
-
-    pub fn end(&self) -> u64 {
-        self.base.get().saturating_add(self.length.get())
-    }
-}
-
-pub type E820Map = Vec<E820Entry, MAX_ENTRIES>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum E820Error {
@@ -62,29 +38,24 @@ pub enum E820Error {
 struct State {
     map: E820Map,
     /// Ranges owned by `crabios` (firmware image, heap/DMA pool).
-    protected: Vec<(u64, u64), MAX_RESERVATIONS>,
+    protected: Vec<PhysRange, MAX_RESERVATIONS>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    map: Vec::new(),
-    protected: Vec::new(),
-});
+static STATE: Once<State> = Once::new();
 
-fn region_kind(ty: RegionType) -> u32 {
+/// Only these four types can appear in the sanitized map.
+fn normalize(ty: RegionType) -> RegionType {
     match ty {
-        RegionType::Ram => E820_RAM,
-        RegionType::AcpiReclaimable => E820_ACPI,
-        RegionType::AcpiNvs => E820_NVS,
-        _ => E820_RESERVED,
+        RegionType::Ram | RegionType::AcpiReclaimable | RegionType::AcpiNvs => ty,
+        _ => RegionType::Reserved,
     }
 }
 
-/// Overlap priority: a higher rank wins.
-fn rank(kind: u32) -> u8 {
+fn rank(kind: RegionType) -> u8 {
     match kind {
-        E820_RAM => 1,
-        E820_ACPI => 2,
-        E820_NVS => 3,
+        RegionType::Ram => 1,
+        RegionType::AcpiReclaimable => 2,
+        RegionType::AcpiNvs => 3,
         _ => 4,
     }
 }
@@ -99,108 +70,89 @@ pub fn build(platform: &[MemoryRegion], reserved: &[PhysRange]) -> Result<E820Ma
         return Err(E820Error::TooManyReservations);
     }
 
-    let mut ranges: Vec<(u64, u64, u32), { MAX_PLATFORM_REGIONS + MAX_RESERVATIONS }> = Vec::new();
-    for r in platform {
-        let end = r.base.saturating_add(r.size);
-        if end > r.base {
-            let _ = ranges.push((r.base, end, region_kind(r.region_type)));
-        }
-    }
-    for range in reserved {
-        let _ = ranges.push((range.start(), range.end(), E820_RESERVED));
-    }
-
-    let mut all: Vec<u64, MAX_ENTRIES> = Vec::new();
-    for &(start, end, _) in &ranges {
-        let _ = all.push(start);
-        let _ = all.push(end);
-    }
-    all.sort_unstable();
+    let ranges = platform
+        .iter()
+        .filter_map(|r| {
+            let range = PhysRange::new(r.base, r.base.saturating_add(r.size))?;
+            Some((range, normalize(r.region_type)))
+        })
+        .chain(reserved.iter().map(|&r| (r, RegionType::Reserved)));
+    // Two endpoints per input. The counts above bound both this vector and
+    // the output, which has at most one entry per consecutive pair.
     let mut points: Vec<u64, MAX_ENTRIES> = Vec::new();
-    for p in all {
-        if points.last() != Some(&p) {
-            let _ = points.push(p);
-        }
+    for (range, _) in ranges.clone() {
+        let _ = points.push(range.start());
+        let _ = points.push(range.end());
     }
+    points.sort_unstable();
 
     let mut map = E820Map::new();
     for w in points.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let kind = ranges
-            .iter()
-            .filter(|&&(s, e, _)| s <= a && b <= e)
-            .map(|&(_, _, k)| k)
-            .max_by_key(|&k| rank(k));
-        let Some(kind) = kind else {
+        let Some(span) = PhysRange::new(w[0], w[1]) else {
+            continue;
+        };
+        let Some(region_type) = ranges
+            .clone()
+            .filter(|(range, _)| range.contains(span))
+            .map(|(_, kind)| kind)
+            .max_by_key(|&kind| rank(kind))
+        else {
             continue;
         };
         if let Some(last) = map.last_mut()
-            && last.kind.get() == kind
-            && last.end() == a
+            && last.region_type == region_type
+            && last.base + last.size == span.start()
         {
-            last.length = U64::new(b - last.base.get());
-            continue;
+            last.size = span.end() - last.base;
+        } else {
+            let _ = map.push(MemoryRegion {
+                base: span.start(),
+                size: span.size(),
+                region_type,
+            });
         }
-        // Cannot overflow: at most one entry per elementary interval.
-        let _ = map.push(E820Entry::new(a, b - a, kind));
     }
     Ok(map)
 }
 
 /// Install a built E820 map to serve from `INT 15h`, recording
 /// `protected` ranges (firmware image and BIOS pool) as owned by crabios.
-pub fn install(map: E820Map, protected: &[PhysRange]) {
+pub fn install(map: E820Map, protected: Vec<PhysRange, MAX_RESERVATIONS>) {
     log::info!("E820 memory map ({} entries):", map.len());
     for e in &map {
         log::info!(
-            "  {:#012x} - {:#012x} (type {})",
-            e.base.get(),
-            e.end(),
-            e.kind.get()
+            "  {:#012x} - {:#012x} ({:?})",
+            e.base,
+            e.base + e.size,
+            e.region_type
         );
     }
 
-    let mut st = STATE.lock();
-    st.map = map;
-    st.protected.clear();
-    for range in protected {
-        let _ = st.protected.push((range.start(), range.end()));
-    }
+    STATE.call_once(|| State { map, protected });
 }
 
-/// Return entry `index` and the continuation index (0 after the last entry).
-pub fn get(index: usize) -> Option<(E820Entry, usize)> {
-    let st = STATE.lock();
-    let entry = *st.map.get(index)?;
-    let next = if index + 1 < st.map.len() {
-        index + 1
-    } else {
-        0
-    };
-    Some((entry, next))
+pub fn regions() -> &'static [MemoryRegion] {
+    STATE.get().map_or(&[], |state| state.map.as_slice())
 }
 
-/// Whether `[start, end)` overlaps memory owned by `crabios`.
-pub fn overlaps_crabios(start: u64, end: u64) -> bool {
+pub fn overlaps_crabios(buffer: PhysRange) -> bool {
     STATE
-        .lock()
-        .protected
-        .iter()
-        .any(|&(s, e)| start < e && end > s)
+        .get()
+        .is_none_or(|state| state.protected.iter().any(|r| r.overlaps(buffer)))
 }
 
 /// End of the contiguous RAM block containing `addr` (or `addr` if none).
-fn contiguous_ram_end(map: &[E820Entry], addr: u64) -> u64 {
-    map.iter()
-        .find(|e| e.kind.get() == E820_RAM && e.base.get() <= addr && addr < e.end())
-        .map_or(addr, E820Entry::end)
+fn contiguous_ram_end(map: &[MemoryRegion], addr: u64) -> u64 {
+    ram(map)
+        .find(|r| r.start() <= addr && addr < r.end())
+        .map_or(addr, |r| r.end())
 }
 
 const MIB: u64 = 1024 * 1024;
 
 /// Sizes reported by `INT 15h AX=E801h`: (KiB of contiguous RAM between 1 MiB
 /// and 16 MiB, 64 KiB blocks of contiguous RAM between 16 MiB and 4 GiB).
-pub fn e801_sizes_of(map: &[E820Entry]) -> (u16, u16) {
+pub fn e801_sizes_of(map: &[MemoryRegion]) -> (u16, u16) {
     let low_end = contiguous_ram_end(map, MIB).min(16 * MIB);
     let low_kib = low_end.saturating_sub(MIB) / 1024;
     let high_end = contiguous_ram_end(map, 16 * MIB).min(4096 * MIB);
@@ -209,17 +161,17 @@ pub fn e801_sizes_of(map: &[E820Entry]) -> (u16, u16) {
 }
 
 /// KiB of contiguous RAM above 1 MiB for `INT 15h AH=88h` (capped at 63 MiB).
-pub fn ext_mem_kib_of(map: &[E820Entry]) -> u16 {
+pub fn ext_mem_kib_of(map: &[MemoryRegion]) -> u16 {
     let end = contiguous_ram_end(map, MIB).min(64 * MIB);
     (end.saturating_sub(MIB) / 1024) as u16
 }
 
 pub fn e801_sizes() -> (u16, u16) {
-    e801_sizes_of(&STATE.lock().map)
+    e801_sizes_of(regions())
 }
 
 pub fn ext_mem_kib() -> u16 {
-    ext_mem_kib_of(&STATE.lock().map)
+    ext_mem_kib_of(regions())
 }
 
 #[cfg(test)]
@@ -234,9 +186,14 @@ mod tests {
         }
     }
 
-    fn entries(map: &E820Map) -> std::vec::Vec<(u64, u64, u32)> {
+    use RegionType::{
+        AcpiNvs as E820_NVS, AcpiReclaimable as E820_ACPI, Ram as E820_RAM,
+        Reserved as E820_RESERVED,
+    };
+
+    fn entries(map: &E820Map) -> std::vec::Vec<(u64, u64, RegionType)> {
         map.iter()
-            .map(|e| (e.base.get(), e.end(), e.kind.get()))
+            .map(|e| (e.base, e.base + e.size, e.region_type))
             .collect()
     }
 
@@ -268,7 +225,7 @@ mod tests {
             ]
         );
         for w in map.windows(2) {
-            assert!(w[0].end() <= w[1].base.get());
+            assert!(w[0].base + w[0].size <= w[1].base);
         }
     }
 
@@ -289,7 +246,10 @@ mod tests {
     #[test]
     fn too_many_regions_is_an_error() {
         let platform = [region(0, 0x1000, RegionType::Ram); MAX_PLATFORM_REGIONS + 1];
-        assert_eq!(build(&platform, &[]), Err(E820Error::TooManyRegions));
+        assert_eq!(
+            build(&platform, &[]).unwrap_err(),
+            E820Error::TooManyRegions
+        );
     }
 
     #[test]
@@ -356,13 +316,13 @@ mod tests {
                 .collect();
             let map = build(&platform, &reserved_phys).unwrap();
             for e in &map {
-                assert!(e.length.get() > 0);
-                assert_eq!(e.end(), e.base.get() + e.length.get());
+                assert!(PhysRange::from_size(e.base, e.size).is_some());
             }
             for w in map.windows(2) {
-                assert!(w[0].end() <= w[1].base.get(), "overlapping output");
-                if w[0].end() == w[1].base.get() {
-                    assert_ne!(w[0].kind.get(), w[1].kind.get(), "adjacent not merged");
+                let end = w[0].base + w[0].size;
+                assert!(end <= w[1].base, "overlapping output");
+                if end == w[1].base {
+                    assert_ne!(w[0].region_type, w[1].region_type, "adjacent not merged");
                 }
             }
             let mut pts = std::vec::Vec::new();
@@ -379,10 +339,10 @@ mod tests {
             for p in pts {
                 let in_reserved = reserved.iter().any(|&(s, e)| s <= p && p < e);
                 let in_platform = platform.iter().any(|r| r.base <= p && p < r.base + r.size);
-                let hit = map.iter().find(|e| e.base.get() <= p && p < e.end());
+                let hit = map.iter().find(|e| e.base <= p && p < e.base + e.size);
                 if in_reserved {
                     assert_eq!(
-                        hit.map(|e| e.kind.get()),
+                        hit.map(|e| e.region_type),
                         Some(E820_RESERVED),
                         "point {p:#x} inside a reservation"
                     );
@@ -391,7 +351,7 @@ mod tests {
                     // Winner selection: most restrictive covering type
                     // (reserved > ACPI NVS > ACPI reclaimable > RAM),
                     // restated here from the module spec as the oracle.
-                    fn rank_of(kind: u32) -> u8 {
+                    fn rank_of(kind: RegionType) -> u8 {
                         match kind {
                             E820_RAM => 1,
                             E820_ACPI => 2,
@@ -402,10 +362,10 @@ mod tests {
                     let expected = platform
                         .iter()
                         .filter(|r| r.base <= p && p < r.base + r.size)
-                        .map(|r| region_kind(r.region_type))
+                        .map(|r| r.region_type)
                         .max_by_key(|&kind| rank_of(kind));
                     assert_eq!(
-                        hit.map(|e| e.kind.get()),
+                        hit.map(|e| e.region_type),
                         expected,
                         "point {p:#x} has wrong winning type"
                     );

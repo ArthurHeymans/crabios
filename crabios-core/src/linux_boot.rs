@@ -7,6 +7,7 @@
 
 use core::ops::RangeInclusive;
 
+use crate::PhysRange;
 use crabefi_boot::bls;
 use crabefi_boot::fs::boot::{self as boot_fs, BootFilesystem, Kind as FsKind};
 use crabefi_boot::fs::gpt;
@@ -16,7 +17,7 @@ use crabefi_boot::linux_boot::{
 };
 use crabefi_drivers::dma::PAGE_SIZE;
 use crabefi_drivers::drivers::storage;
-use crabefi_memmap::{MemoryRegion, RegionType};
+use crabefi_memmap::MemoryRegion;
 use crabefi_ui::FramebufferConfig;
 use heapless::{String, Vec};
 use spin::Mutex;
@@ -25,32 +26,17 @@ use crate::bios::e820;
 
 /// Tracks physical ranges claimed during a direct Linux load so kernel, initrd,
 /// boot_params, and cmdline never overlap each other.
-static CLAIMED_RANGES: Mutex<Vec<(u64, u64), 16>> = Mutex::new(Vec::new());
+static CLAIMED_RANGES: Mutex<Vec<PhysRange, 16>> = Mutex::new(Vec::new());
 
 struct BiosLinuxMemoryBackend;
 
-fn overlaps_claimed(claimed: &[(u64, u64)], start: u64, end: u64) -> bool {
-    claimed.iter().any(|&(cs, ce)| start < ce && end > cs)
-}
-
-fn fits_e820_ram(start: u64, end: u64) -> bool {
-    let mut idx = 0usize;
-    loop {
-        let Some((entry, next)) = e820::get(idx) else {
-            return false;
-        };
-        if entry.kind.get() == e820::E820_RAM {
-            let e_start = entry.base.get();
-            let e_end = e_start.saturating_add(entry.length.get());
-            if start >= e_start && end <= e_end {
-                return true;
-            }
-        }
-        if next == 0 {
-            return false;
-        }
-        idx = next;
+fn export_map(params: &mut BootParams, regions: &[MemoryRegion]) -> Result<usize, E820MapError> {
+    // CrabEFI truncates at the Linux zeropage limit. Never publish a prefix.
+    if regions.len() > 128 {
+        return Err(E820MapError::TooManyEntries);
     }
+    params.set_memory_map(regions);
+    Ok(params.num_e820_entries())
 }
 
 // SAFETY: every claim or allocation lies inside an `E820_RAM` entry (crabios's
@@ -58,44 +44,21 @@ fn fits_e820_ram(start: u64, end: u64) -> bool {
 // `CLAIMED_RANGES`, which rejects overlapping ranges until they are freed.
 unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
     fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError> {
-        let mut regions: Vec<MemoryRegion, 64> = Vec::new();
-        let mut idx = 0usize;
-        while let Some((entry, next)) = e820::get(idx) {
-            let region_type = match entry.kind.get() {
-                e820::E820_RAM => RegionType::Ram,
-                e820::E820_ACPI => RegionType::AcpiReclaimable,
-                e820::E820_NVS => RegionType::AcpiNvs,
-                _ => RegionType::Reserved,
-            };
-            let _ = regions.push(MemoryRegion {
-                base: entry.base.get(),
-                size: entry.length.get(),
-                region_type,
-            });
-            if next == 0 {
-                break;
-            }
-            idx = next;
-        }
-        params.set_memory_map(&regions);
-        Ok(params.num_e820_entries())
+        export_map(params, e820::regions())
     }
 
     fn claim_address(&self, address: u64, pages: u64) -> bool {
         let Some(bytes) = pages.checked_mul(PAGE_SIZE) else {
             return false;
         };
-        let Some(end) = address.checked_add(bytes) else {
+        let Some(span) = PhysRange::from_size(address, bytes) else {
             return false;
         };
-        if !fits_e820_ram(address, end) {
+        if !e820::ram(e820::regions()).any(|ram| ram.contains(span)) {
             return false;
         }
         let mut claimed = CLAIMED_RANGES.lock();
-        if overlaps_claimed(&claimed, address, end) {
-            return false;
-        }
-        claimed.push((address, end)).is_ok()
+        !claimed.iter().any(|r| r.overlaps(span)) && claimed.push(span).is_ok()
     }
 
     fn allocate_in_range(
@@ -109,65 +72,48 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
         let align = alignment.max(PAGE_SIZE);
         let mut claimed = CLAIMED_RANGES.lock();
 
-        let mut best: Option<u64> = None;
-        let mut idx = 0usize;
-        while let Some((entry, next)) = e820::get(idx) {
-            if entry.kind.get() == e820::E820_RAM {
-                let r_start = entry.base.get().max(*range.start());
-                let r_end = entry
-                    .base
-                    .get()
-                    .saturating_add(entry.length.get())
-                    .min(range.end().saturating_add(1));
-
-                if r_end > r_start && r_end - r_start >= bytes {
-                    match placement {
-                        Placement::Lowest => {
-                            let mut cand = (r_start.checked_add(align - 1)?) & !(align - 1);
-                            while cand.checked_add(bytes).is_some_and(|e| e <= r_end) {
-                                if !overlaps_claimed(&claimed, cand, cand + bytes) {
-                                    if best.is_none_or(|b| cand < b) {
-                                        best = Some(cand);
-                                    }
-                                    break;
-                                }
-                                cand = cand.checked_add(align)?;
-                            }
-                        }
-                        Placement::Highest => {
-                            let mut cand = (r_end - bytes) & !(align - 1);
-                            while cand >= r_start {
-                                if !overlaps_claimed(&claimed, cand, cand + bytes) {
-                                    if best.is_none_or(|b| cand > b) {
-                                        best = Some(cand);
-                                    }
-                                    break;
-                                }
-                                match cand.checked_sub(align) {
-                                    Some(prev) => cand = prev,
-                                    None => break,
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            idx = next;
+        if bytes == 0 || !align.is_power_of_two() {
+            return None;
         }
-
-        if let Some(addr) = best {
-            claimed.push((addr, addr + bytes)).ok()?;
-        }
-        best
+        let mut ram = e820::ram(e820::regions());
+        let find = |r: PhysRange| {
+            let low = r.start().max(*range.start());
+            let end = r.end().min(range.end().saturating_add(1));
+            let high = end.checked_sub(bytes)?;
+            let mut addr = match placement {
+                Placement::Lowest => low.checked_next_multiple_of(align)?,
+                Placement::Highest => high & !(align - 1),
+            };
+            while (low..=high).contains(&addr) {
+                let span = PhysRange::from_size(addr, bytes)?;
+                let Some(hit) = claimed.iter().find(|r| r.overlaps(span)) else {
+                    return Some(span);
+                };
+                addr = match placement {
+                    Placement::Lowest => hit.end().checked_next_multiple_of(align)?,
+                    Placement::Highest => hit.start().checked_sub(bytes)? & !(align - 1),
+                };
+            }
+            None
+        };
+        // The map is sorted, so the first fit in this direction is optimal.
+        let span = match placement {
+            Placement::Lowest => ram.find_map(find),
+            Placement::Highest => ram.rev().find_map(find),
+        }?;
+        claimed.push(span).ok()?;
+        Some(span.start())
     }
 
     unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
-        let end = address.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let Some(span) = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|size| PhysRange::from_size(address, size))
+        else {
+            return false;
+        };
         let mut claimed = CLAIMED_RANGES.lock();
-        if let Some(pos) = claimed.iter().position(|&(s, e)| s == address && e == end) {
+        if let Some(pos) = claimed.iter().position(|&r| r == span) {
             claimed.swap_remove(pos);
             true
         } else {
@@ -181,7 +127,7 @@ static BIOS_LINUX_MEMORY: BiosLinuxMemoryBackend = BiosLinuxMemoryBackend;
 #[cfg(test)]
 #[test]
 fn native_map_preserves_splits_or_rejects_the_whole_map() {
-    use crate::platform::PhysRange;
+    use crabefi_memmap::RegionType;
 
     // Each island of reserved memory splits the surrounding RAM in two.
     let mut platform = [MemoryRegion {
@@ -196,13 +142,11 @@ fn native_map_preserves_splits_or_rejects_the_whole_map() {
     }
     let mut params = BootParams::new();
     let map = e820::build(&platform, &[]).unwrap();
-    e820::install(map, &[]);
-    assert_eq!(BIOS_LINUX_MEMORY.populate_e820(&mut params).unwrap(), 127);
+    assert_eq!(export_map(&mut params, &map).unwrap(), 127);
     let extra = PhysRange::new(129 * PAGE_SIZE, 130 * PAGE_SIZE).unwrap();
     let map = e820::build(&platform, &[extra]).unwrap();
-    e820::install(map, &[]);
     assert!(matches!(
-        BIOS_LINUX_MEMORY.populate_e820(&mut params),
+        export_map(&mut params, &map),
         Err(E820MapError::TooManyEntries)
     ));
 }

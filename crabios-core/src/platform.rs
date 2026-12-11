@@ -63,6 +63,22 @@ impl PhysRange {
         }
     }
 
+    pub(crate) fn from_size(start: u64, size: u64) -> Option<Self> {
+        Self::new(start, start.checked_add(size)?)
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    pub(crate) fn size(self) -> u64 {
+        self.end - self.start
+    }
+
     /// Inclusive start address.
     pub const fn start(&self) -> u64 {
         self.start

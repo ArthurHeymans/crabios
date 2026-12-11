@@ -45,12 +45,11 @@ use crate::shim16::{self, InstallError as ShimInstallError};
 /// Maximum caller-supplied firmware regions. Together with the low-memory
 /// reservation and the BIOS pool they must fit `e820::MAX_RESERVATIONS`.
 pub const MAX_FIRMWARE_REGIONS: usize = 6;
-const MAX_PROTECTED: usize = 1 + MAX_FIRMWARE_REGIONS;
+const MAX_PROTECTED: usize = bios::e820::MAX_RESERVATIONS;
 const MAX_RESERVED: usize = 2 + MAX_FIRMWARE_REGIONS;
 // The layout arithmetic above assumes the E820 builder accepts this many
 // reservations; fail compilation if that ever changes underneath us.
 const _: () = assert!(MAX_RESERVED <= bios::e820::MAX_RESERVATIONS);
-const _: () = assert!(MAX_PROTECTED <= bios::e820::MAX_RESERVATIONS);
 
 /// Legacy BIOS area reserved in E820: EBDA through the end of the F-segment.
 const LOW_RESERVED: PhysRange = match PhysRange::new(bios::EBDA_PHYS, 0x10_0000) {
@@ -145,8 +144,8 @@ fn find_reserved_pool(map: &E820Map, size: u64) -> Option<u64> {
     const MAX_END: u64 = 0x1_0000_0000; // Stay below 4 GiB for 32-bit DMA & trampoline.
 
     let mut best: Option<u64> = None;
-    for e in map.iter().filter(|e| e.kind.get() == bios::e820::E820_RAM) {
-        let r_start = e.base.get().max(MIN_BASE);
+    for e in bios::e820::ram(map) {
+        let r_start = e.start().max(MIN_BASE);
         let r_end = e.end().min(MAX_END);
         if r_end <= r_start || r_end - r_start < size {
             continue;
@@ -411,7 +410,7 @@ impl<'a> BootPlan<'a> {
             crate::allocator::TOTAL_POOL_SIZE >> 20
         );
         crate::allocator::init(pool.start());
-        bios::e820::install(self.plan.map, &self.plan.protected);
+        bios::e820::install(self.plan.map, self.plan.protected);
 
         bios::display::init(self.cfg.framebuffer);
         bios::int19::set_reset_handler(self.cfg.reset);
@@ -535,9 +534,9 @@ mod tests {
             let entry = plan
                 .map
                 .iter()
-                .find(|e| e.base.get() <= probe && probe < e.end())
+                .find(|e| e.base <= probe && probe < e.base + e.size)
                 .expect("probe inside a mapped entry");
-            assert_eq!(entry.kind.get(), bios::e820::E820_RESERVED);
+            assert_eq!(entry.region_type, crabefi_memmap::RegionType::Reserved);
         }
 
         // Below the 16 MiB pool floor there is no placement: the pure
