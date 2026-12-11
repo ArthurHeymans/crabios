@@ -2,7 +2,7 @@
 //! console, ACPI RSDP, CBMEM entries (SMBIOS), and the forward tag.
 
 use crabefi_drivers::drivers::serial::SerialConfig;
-use crabefi_drivers::platform::PciEcamRegion;
+use crabefi_drivers::platform::{MAX_ECAM_REGIONS, PciEcamRegion};
 use crabefi_memmap::{MemoryRegion, RegionType};
 use crabefi_ui::FramebufferConfig;
 use heapless::Vec;
@@ -155,7 +155,7 @@ fn rsdp_in_area(base: u64, size: u32) -> Option<u64> {
 ///
 /// # Safety
 /// The RSDP and the tables it refers to must point into readable physical memory.
-pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
+pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, MAX_ECAM_REGIONS> {
     let mut out = Vec::new();
     let Some(rsdp_bytes) = read_at::<[u8; 36]>(rsdp) else {
         return out;
@@ -217,7 +217,7 @@ pub unsafe fn mcfg_regions(rsdp: u64) -> Vec<PciEcamRegion, 4> {
                 .is_some_and(|size| addressable(region.base, size))
                 && out.push(region).is_err()
             {
-                // A partial MCFG would hide buses. Use legacy PCI instead.
+                log::warn!("MCFG exceeds {MAX_ECAM_REGIONS} allocations; using legacy PCI");
                 return Vec::new();
             }
         }

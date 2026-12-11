@@ -16,8 +16,8 @@
 //! are loggable on the *configured* console. `install` then executes the
 //! plan; the only errors it can return are shim-install failures, after
 //! takeover. A few optional inputs deliberately degrade in `install`
-//! instead of erroring: invalid ECAM regions fall back to legacy PCI
-//! access, invalid framebuffer parameters are filtered by display init.
+//! instead of erroring: rejected explicit ECAM disables PCI access, and
+//! display init filters invalid framebuffer parameters.
 //!
 //! The one inherently silent failure is an invalid configured console
 //! itself: with no usable console there is no channel to report it on, and
@@ -418,7 +418,7 @@ impl<'a> BootPlan<'a> {
         if !self.cfg.pci_ecam_regions.is_empty()
             && pci::set_ecam_regions(self.cfg.pci_ecam_regions).is_err()
         {
-            log::warn!("Invalid PCIe ECAM regions; using legacy configuration access");
+            log::warn!("Invalid explicit ECAM configuration; PCI access unavailable");
         }
         pci::init();
         pci::bind_drivers(|_| true);
