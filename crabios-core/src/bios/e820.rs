@@ -19,7 +19,17 @@ pub const MAX_RESERVATIONS: usize = 8;
 /// Maximum number of entries in the resulting map.
 pub const MAX_ENTRIES: usize = 2 * (MAX_PLATFORM_REGIONS + MAX_RESERVATIONS);
 
-pub type E820Map = Vec<MemoryRegion, MAX_ENTRIES>;
+/// Only `build` can construct a nonempty map. Allocation relies on its order.
+#[derive(Debug)]
+pub struct E820Map(Vec<MemoryRegion, MAX_ENTRIES>);
+
+impl core::ops::Deref for E820Map {
+    type Target = [MemoryRegion];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 pub fn ram(map: &[MemoryRegion]) -> impl DoubleEndedIterator<Item = PhysRange> + '_ {
     map.iter()
@@ -86,7 +96,7 @@ pub fn build(platform: &[MemoryRegion], reserved: &[PhysRange]) -> Result<E820Ma
     }
     points.sort_unstable();
 
-    let mut map = E820Map::new();
+    let mut map = Vec::<MemoryRegion, MAX_ENTRIES>::new();
     for w in points.windows(2) {
         let Some(span) = PhysRange::new(w[0], w[1]) else {
             continue;
@@ -112,14 +122,14 @@ pub fn build(platform: &[MemoryRegion], reserved: &[PhysRange]) -> Result<E820Ma
             });
         }
     }
-    Ok(map)
+    Ok(E820Map(map))
 }
 
 /// Install a built E820 map to serve from `INT 15h`, recording
 /// `protected` ranges (firmware image and BIOS pool) as owned by crabios.
 pub fn install(map: E820Map, protected: Vec<PhysRange, MAX_RESERVATIONS>) {
     log::info!("E820 memory map ({} entries):", map.len());
-    for e in &map {
+    for e in map.iter() {
         log::info!(
             "  {:#012x} - {:#012x} ({:?})",
             e.base,
@@ -131,8 +141,9 @@ pub fn install(map: E820Map, protected: Vec<PhysRange, MAX_RESERVATIONS>) {
     STATE.call_once(|| State { map, protected });
 }
 
-pub fn regions() -> &'static [MemoryRegion] {
-    STATE.get().map_or(&[], |state| state.map.as_slice())
+pub fn regions() -> &'static E820Map {
+    static EMPTY: E820Map = E820Map(Vec::new());
+    STATE.get().map_or(&EMPTY, |state| &state.map)
 }
 
 pub fn overlaps_crabios(buffer: PhysRange) -> bool {
@@ -315,7 +326,7 @@ mod tests {
                 .filter_map(|&(s, e)| PhysRange::new(s, e))
                 .collect();
             let map = build(&platform, &reserved_phys).unwrap();
-            for e in &map {
+            for e in map.iter() {
                 assert!(PhysRange::from_size(e.base, e.size).is_some());
             }
             for w in map.windows(2) {

@@ -17,7 +17,6 @@ use crabefi_boot::linux_boot::{
 };
 use crabefi_drivers::dma::PAGE_SIZE;
 use crabefi_drivers::drivers::storage;
-use crabefi_memmap::MemoryRegion;
 use crabefi_ui::FramebufferConfig;
 use heapless::{String, Vec};
 use spin::Mutex;
@@ -26,25 +25,31 @@ use crate::bios::e820;
 
 /// Tracks physical ranges claimed during a direct Linux load so kernel, initrd,
 /// boot_params, and cmdline never overlap each other.
-static CLAIMED_RANGES: Mutex<Vec<PhysRange, 16>> = Mutex::new(Vec::new());
+struct BiosLinuxMemoryBackend<'a> {
+    map: &'a e820::E820Map,
+    claimed: Mutex<Vec<PhysRange, 16>>,
+}
 
-struct BiosLinuxMemoryBackend;
-
-fn export_map(params: &mut BootParams, regions: &[MemoryRegion]) -> Result<usize, E820MapError> {
-    // CrabEFI truncates at the Linux zeropage limit. Never publish a prefix.
-    if regions.len() > 128 {
-        return Err(E820MapError::TooManyEntries);
+impl<'a> BiosLinuxMemoryBackend<'a> {
+    fn new(map: &'a e820::E820Map) -> Self {
+        Self {
+            map,
+            claimed: Mutex::new(Vec::new()),
+        }
     }
-    params.set_memory_map(regions);
-    Ok(params.num_e820_entries())
 }
 
 // SAFETY: every claim or allocation lies inside an `E820_RAM` entry (crabios's
 // own image and pool are E820-reserved, so never returned) and is recorded in
-// `CLAIMED_RANGES`, which rejects overlapping ranges until they are freed.
-unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
+// the sole boot session's claim set until freed.
+unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend<'_> {
     fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError> {
-        export_map(params, e820::regions())
+        // CrabEFI truncates at the Linux zeropage limit. Never publish a prefix.
+        if self.map.len() > 128 {
+            return Err(E820MapError::TooManyEntries);
+        }
+        params.set_memory_map(self.map);
+        Ok(params.num_e820_entries())
     }
 
     fn claim_address(&self, address: u64, pages: u64) -> bool {
@@ -54,10 +59,10 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
         let Some(span) = PhysRange::from_size(address, bytes) else {
             return false;
         };
-        if !e820::ram(e820::regions()).any(|ram| ram.contains(span)) {
+        if !e820::ram(self.map).any(|ram| ram.contains(span)) {
             return false;
         }
-        let mut claimed = CLAIMED_RANGES.lock();
+        let mut claimed = self.claimed.lock();
         !claimed.iter().any(|r| r.overlaps(span)) && claimed.push(span).is_ok()
     }
 
@@ -70,12 +75,12 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
     ) -> Option<u64> {
         let bytes = pages.checked_mul(PAGE_SIZE)?;
         let align = alignment.max(PAGE_SIZE);
-        let mut claimed = CLAIMED_RANGES.lock();
+        let mut claimed = self.claimed.lock();
 
         if bytes == 0 || !align.is_power_of_two() {
             return None;
         }
-        let mut ram = e820::ram(e820::regions());
+        let mut ram = e820::ram(self.map);
         let find = |r: PhysRange| {
             let low = r.start().max(*range.start());
             let end = r.end().min(range.end().saturating_add(1));
@@ -112,7 +117,7 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
         else {
             return false;
         };
-        let mut claimed = CLAIMED_RANGES.lock();
+        let mut claimed = self.claimed.lock();
         if let Some(pos) = claimed.iter().position(|&r| r == span) {
             claimed.swap_remove(pos);
             true
@@ -120,35 +125,6 @@ unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend {
             false
         }
     }
-}
-
-static BIOS_LINUX_MEMORY: BiosLinuxMemoryBackend = BiosLinuxMemoryBackend;
-
-#[cfg(test)]
-#[test]
-fn native_map_preserves_splits_or_rejects_the_whole_map() {
-    use crabefi_memmap::RegionType;
-
-    // Each island of reserved memory splits the surrounding RAM in two.
-    let mut platform = [MemoryRegion {
-        base: 0,
-        size: 256 * PAGE_SIZE,
-        region_type: RegionType::Ram,
-    }; e820::MAX_PLATFORM_REGIONS];
-    for (i, region) in platform.iter_mut().skip(1).enumerate() {
-        region.base = (2 * i as u64 + 1) * PAGE_SIZE;
-        region.size = PAGE_SIZE;
-        region.region_type = RegionType::Reserved;
-    }
-    let mut params = BootParams::new();
-    let map = e820::build(&platform, &[]).unwrap();
-    assert_eq!(export_map(&mut params, &map).unwrap(), 127);
-    let extra = PhysRange::new(129 * PAGE_SIZE, 130 * PAGE_SIZE).unwrap();
-    let map = e820::build(&platform, &[extra]).unwrap();
-    assert!(matches!(
-        export_map(&mut params, &map),
-        Err(E820MapError::TooManyEntries)
-    ));
 }
 
 /// `path` from a boot entry made relative to the filesystem root and
@@ -169,6 +145,7 @@ fn boot_path(prefix: &str, path: &str) -> Option<String<128>> {
 /// Where entries are looked up and what the kernel is handed.
 #[derive(Clone, Copy)]
 struct LoadContext<'a> {
+    memory: &'a BiosLinuxMemoryBackend<'a>,
     /// Prefix of BLS paths on this filesystem (e.g. `boot/`).
     prefix: &'a str,
     acpi_rsdp: Option<u64>,
@@ -176,15 +153,15 @@ struct LoadContext<'a> {
 }
 
 /// Load one boot entry's kernel and initrds; returns the loaded kernel.
-fn load_entry(
+fn load_entry<'a>(
     fs: &mut dyn BootFilesystem,
-    ctx: LoadContext<'_>,
+    ctx: LoadContext<'a>,
     source: &str,
     title: &str,
     linux: &str,
     initrds: &[impl AsRef<str>],
     options: &str,
-) -> Option<LoadedLinux<'static>> {
+) -> Option<LoadedLinux<'a>> {
     let prefix = ctx.prefix;
     let kernel = boot_path(prefix, linux)?;
     let mut initrd_paths: Vec<String<128>, { bls::MAX_INITRDS }> = Vec::new();
@@ -198,7 +175,7 @@ fn load_entry(
     log::info!("Direct Linux boot ({}): '{}' -> {}", source, title, kernel);
     linux_boot::load_linux_from_fs::<true>(
         fs,
-        &BIOS_LINUX_MEMORY,
+        ctx.memory,
         kernel.as_str(),
         &initrd_refs,
         options,
@@ -212,7 +189,7 @@ fn load_entry(
 
 /// Load the first working BLS (`<prefix>loader/entries`) or `grub.cfg`
 /// entry on `fs`.
-fn load_from_fs(fs: &mut dyn BootFilesystem, ctx: LoadContext<'_>) -> Option<LoadedLinux<'static>> {
+fn load_from_fs<'a>(fs: &mut dyn BootFilesystem, ctx: LoadContext<'a>) -> Option<LoadedLinux<'a>> {
     if let Ok(discovery) = bls::discover_entries_at(fs, ctx.prefix) {
         for entry in &discovery.entries {
             let loaded = load_entry(
@@ -255,7 +232,9 @@ fn load_from_fs(fs: &mut dyn BootFilesystem, ctx: LoadContext<'_>) -> Option<Loa
 /// `grub.cfg` Linux entries (FAT, plus ext4 with the `ext4` feature) and boot
 /// the first valid kernel directly. Returns if nothing could be booted.
 pub fn try_discover_and_boot(acpi_rsdp: Option<u64>, framebuffer: Option<&FramebufferConfig>) {
+    let memory = BiosLinuxMemoryBackend::new(e820::regions());
     let root = LoadContext {
+        memory: &memory,
         prefix: "",
         acpi_rsdp,
         framebuffer,
@@ -298,5 +277,66 @@ pub fn try_discover_and_boot(acpi_rsdp: Option<u64>, framebuffer: Option<&Frameb
                 unsafe { kernel.boot_direct() }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabefi_memmap::{MemoryRegion, RegionType};
+
+    #[test]
+    fn aligned_allocations_skip_claims_and_reserved_holes_in_both_directions() {
+        let p = PAGE_SIZE;
+        let map = e820::build(
+            &[MemoryRegion {
+                base: p,
+                size: 15 * p,
+                region_type: RegionType::Ram,
+            }],
+            &[PhysRange::new(6 * p, 10 * p).unwrap()],
+        )
+        .unwrap();
+        let memory = BiosLinuxMemoryBackend::new(&map);
+        assert!(memory.claim_address(2 * p, 2));
+        assert!(memory.claim_address(14 * p, 2));
+        let alloc = |placement| memory.allocate_in_range(2, p..=16 * p - 1, 2 * p, placement);
+        assert_eq!(alloc(Placement::Lowest), Some(4 * p));
+        assert_eq!(alloc(Placement::Highest), Some(12 * p));
+        assert_eq!(alloc(Placement::Lowest), Some(10 * p));
+        assert_eq!(alloc(Placement::Highest), None);
+    }
+
+    #[test]
+    fn native_map_preserves_splits_or_rejects_the_whole_map() {
+        // Each island of reserved memory splits the surrounding RAM in two.
+        let mut platform = [MemoryRegion {
+            base: 0,
+            size: 256 * PAGE_SIZE,
+            region_type: RegionType::Ram,
+        }; e820::MAX_PLATFORM_REGIONS];
+        for (i, region) in platform.iter_mut().skip(1).enumerate() {
+            region.base = (2 * i as u64 + 1) * PAGE_SIZE;
+            region.size = PAGE_SIZE;
+            region.region_type = RegionType::Reserved;
+        }
+        let mut params = BootParams::new();
+        let tail = PhysRange::new(255 * PAGE_SIZE, 256 * PAGE_SIZE).unwrap();
+        let map = e820::build(&platform, &[tail]).unwrap();
+        let backend = BiosLinuxMemoryBackend::new(&map);
+        assert_eq!(backend.populate_e820(&mut params).unwrap(), 128);
+        let last = |params: &BootParams| {
+            let e = params.e820_entry(127).unwrap();
+            (e.addr, e.size, e.entry_type)
+        };
+        assert_eq!(last(&params), (tail.start(), PAGE_SIZE, 2));
+        let extra = PhysRange::new(129 * PAGE_SIZE, 130 * PAGE_SIZE).unwrap();
+        let map = e820::build(&platform, &[extra]).unwrap();
+        assert!(matches!(
+            BiosLinuxMemoryBackend::new(&map).populate_e820(&mut params),
+            Err(E820MapError::TooManyEntries)
+        ));
+        assert_eq!(params.num_e820_entries(), 128);
+        assert_eq!(last(&params), (tail.start(), PAGE_SIZE, 2));
     }
 }
