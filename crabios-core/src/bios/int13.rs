@@ -50,10 +50,20 @@ struct EddDriveParams {
     bytes_per_sector: U16,
 }
 
+const _: () = assert!(core::mem::size_of::<EddDriveParams>() == 26);
+const _: () = assert!(core::mem::size_of::<DiskAddressPacket>() == 16);
+
 #[derive(Clone, Copy)]
 struct DriveEntry {
     id: StorageId,
     total_sectors: u64,
+}
+
+impl DriveEntry {
+    fn contains(self, lba: u64, count: u16) -> bool {
+        lba.checked_add(u64::from(count))
+            .is_some_and(|end| end <= self.total_sectors)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,10 +128,7 @@ fn drive(dl: u8) -> Option<DriveEntry> {
 /// at `buf`. On failure returns the status and the number of sectors done.
 fn transfer(dir: Dir, dl: u8, lba: u64, count: u16, buf: u64) -> Result<(), (u8, u16)> {
     let entry = drive(dl).ok_or((DISK_RET_EPARAM, 0))?;
-    if lba
-        .checked_add(count as u64)
-        .is_none_or(|end| end > entry.total_sectors)
-    {
+    if !entry.contains(lba, count) {
         return Err((DISK_RET_ESECTOR, 0));
     }
     if count == 0 {
@@ -244,37 +251,59 @@ pub fn handle(regs: &mut Bregs) {
             regs.set_al(st);
             finish(regs, st);
         }
-        // AH=02h/03h: CHS read/write AL sectors to/from ES:BX.
-        0x02 | 0x03 => {
-            let dir = if regs.ah() == 0x02 {
-                Dir::Read
+        // CHS and EDD share the transfer, but report partial counts differently.
+        op @ (0x02 | 0x03 | 0x42 | 0x43) => {
+            let dir = match op {
+                0x02 | 0x42 => Dir::Read,
+                _ => Dir::Write,
+            };
+            let (lba, count, buf, packet) = if matches!(op, 0x02 | 0x03) {
+                let Some(lba) = chs_lba(regs) else {
+                    return finish(regs, DISK_RET_EPARAM);
+                };
+                (
+                    lba,
+                    u16::from(regs.al()),
+                    Bregs::far_to_phys(regs.es, regs.bx()),
+                    None,
+                )
             } else {
-                Dir::Write
+                let Some((addr, dap)) = read_dap(regs) else {
+                    return finish(regs, DISK_RET_EPARAM);
+                };
+                (
+                    dap.lba.get(),
+                    dap.count.get(),
+                    dap_buffer(addr, &dap),
+                    Some(addr),
+                )
             };
-            let Some(lba) = chs_lba(regs) else {
-                return finish(regs, DISK_RET_EPARAM);
-            };
-            let buf = Bregs::far_to_phys(regs.es, regs.bx());
-            match transfer(dir, dl, lba, regs.al() as u16, buf) {
+            match transfer(dir, dl, lba, count, buf) {
                 Ok(()) => finish(regs, DISK_RET_SUCCESS),
                 Err((status, done)) => {
-                    regs.set_al(done as u8);
+                    match packet {
+                        Some(addr) => set_dap_count(addr, done),
+                        None => regs.set_al(done as u8),
+                    }
                     finish(regs, status);
                 }
             }
         }
-        // AH=04h: Verify sectors (CHS) — checks the address range.
-        // AH=0Ch: Seek (CHS).
-        0x04 | 0x0C => {
-            let count = if regs.ah() == 0x04 {
-                regs.al() as u64
+        // Verify checks the requested range. Seek checks just the target sector.
+        op @ (0x04 | 0x0C | 0x44 | 0x47) => {
+            let (lba, count) = if matches!(op, 0x04 | 0x0C) {
+                let Some(lba) = chs_lba(regs) else {
+                    return finish(regs, DISK_RET_ESECTOR);
+                };
+                (lba, u16::from(regs.al()))
             } else {
-                1
+                let Some((_, dap)) = read_dap(regs) else {
+                    return finish(regs, DISK_RET_EPARAM);
+                };
+                (dap.lba.get(), dap.count.get())
             };
-            let ok = chs_lba(regs).zip(drive(dl)).is_some_and(|(lba, d)| {
-                lba.checked_add(count)
-                    .is_some_and(|end| end <= d.total_sectors)
-            });
+            let count = if matches!(op, 0x0C | 0x47) { 1 } else { count };
+            let ok = drive(dl).is_some_and(|d| d.contains(lba, count));
             finish(
                 regs,
                 if ok {
@@ -295,7 +324,9 @@ pub fn handle(regs: &mut Bregs) {
             regs.set_bl(0);
             regs.set_dh((HEADS - 1) as u8);
             regs.set_dl(drive_count());
-            regs.set_cx(((max_cyl & 0xFF) << 8) | (((max_cyl >> 8) & 0x03) << 6) | 63);
+            regs.set_cx(
+                ((max_cyl & 0xFF) << 8) | (((max_cyl >> 8) & 0x03) << 6) | SECTORS_PER_TRACK as u16,
+            );
             finish(regs, DISK_RET_SUCCESS);
         }
         // AH=15h: Disk type — fixed disk, CX:DX = sector count.
@@ -321,51 +352,6 @@ pub fn handle(regs: &mut Bregs) {
             *LAST_STATUS.lock() = DISK_RET_SUCCESS;
             regs.set_ah(0x21);
             regs.clear_cf();
-        }
-        // AH=42h/43h: Extended read/write. The DAP count is updated with the
-        // number of sectors transferred.
-        0x42 | 0x43 => {
-            let dir = if regs.ah() == 0x42 {
-                Dir::Read
-            } else {
-                Dir::Write
-            };
-            let Some((addr, dap)) = read_dap(regs) else {
-                return finish(regs, DISK_RET_EPARAM);
-            };
-            let buf = dap_buffer(addr, &dap);
-            match transfer(dir, dl, dap.lba.get(), dap.count.get(), buf) {
-                Ok(()) => finish(regs, DISK_RET_SUCCESS),
-                Err((status, done)) => {
-                    set_dap_count(addr, done);
-                    finish(regs, status);
-                }
-            }
-        }
-        // AH=44h: Extended verify; AH=47h: Extended seek.
-        0x44 | 0x47 => {
-            let Some((_, dap)) = read_dap(regs) else {
-                return finish(regs, DISK_RET_EPARAM);
-            };
-            let count = if regs.ah() == 0x44 {
-                dap.count.get() as u64
-            } else {
-                1
-            };
-            let ok = drive(dl).is_some_and(|d| {
-                dap.lba
-                    .get()
-                    .checked_add(count)
-                    .is_some_and(|end| end <= d.total_sectors)
-            });
-            finish(
-                regs,
-                if ok {
-                    DISK_RET_SUCCESS
-                } else {
-                    DISK_RET_ESECTOR
-                },
-            );
         }
         // AH=48h: Extended drive parameters into the caller's buffer at DS:SI,
         // whose first word is the buffer size (at least 26 bytes).
@@ -424,11 +410,5 @@ mod tests {
         assert_eq!(chs_lba(&chs(1023, 254, 63)), Some(1024 * 255 * 63 - 1));
         assert_eq!(chs_lba(&chs(0, 0, 0)), None);
         assert_eq!(chs_lba(&chs(0, 255, 1)), None);
-    }
-
-    #[test]
-    fn edd_params_layout() {
-        assert_eq!(core::mem::size_of::<EddDriveParams>(), 26);
-        assert_eq!(core::mem::size_of::<DiskAddressPacket>(), 16);
     }
 }
