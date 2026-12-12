@@ -153,6 +153,9 @@ fn rsdp_in_area(base: u64, size: u32) -> Option<u64> {
 
 /// MCFG gives the base for bus zero. The PCI driver indexes from bus_start.
 fn ecam_base(bus_zero: u64, bus_start: u8) -> Option<u64> {
+    if bus_zero == 0 {
+        return None;
+    }
     bus_zero.checked_add(u64::from(bus_start) << 20)
 }
 
@@ -423,6 +426,7 @@ mod tests {
 
     #[test]
     fn nonzero_bus_start() {
+        assert_eq!(ecam_base(0, 1), None);
         assert_eq!(ecam_base(0xb000_0000, 0x40), Some(0xb400_0000));
         assert_eq!(ecam_base(0xffff_ffff_fff0_0000, 1), None);
     }
