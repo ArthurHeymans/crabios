@@ -2,6 +2,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "src/gdt.rs"]
+mod gdt;
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -19,7 +22,11 @@ fn main() {
         Ok("x86") => ("--32", "elf_i386", "RUST64=0"),
         _ => panic!("crabios requires an x86 or x86_64 target"),
     };
+    println!("cargo:rerun-if-changed=src/gdt.rs");
+    let bytes: Vec<_> = gdt::GDT.into_iter().flat_map(u64::to_le_bytes).collect();
+    std::fs::write(out_dir.join("gdt.bin"), bytes).unwrap();
     let status = Command::new("as")
+        .current_dir(&out_dir)
         .args([as_flag, "--defsym", rust64, "-o"])
         .arg(&shim_obj)
         .arg(&shim_src)
@@ -36,6 +43,28 @@ fn main() {
         .status()
         .expect("failed to run GNU ld");
     assert!(status.success(), "ld failed on shim16.o");
+
+    // Check Rust against the linked addresses, not another list of offsets.
+    let symbols = Command::new("objdump")
+        .arg("-t")
+        .arg(&shim_elf)
+        .output()
+        .unwrap();
+    assert!(symbols.status.success(), "objdump failed on shim16.elf");
+    let mut offsets = String::new();
+    for line in std::str::from_utf8(&symbols.stdout).unwrap().lines() {
+        let mut fields = line.split_whitespace();
+        let Some(address) = fields.next() else {
+            continue;
+        };
+        let Some(name) = fields.next_back() else {
+            continue;
+        };
+        if name.starts_with("hdr_") || name.starts_with("BR_") {
+            offsets.push_str(&format!("const {name}: usize = 0x{address};\n"));
+        }
+    }
+    std::fs::write(out_dir.join("offsets.rs"), offsets).unwrap();
 
     let status = Command::new("objcopy")
         .args(["-O", "binary"])

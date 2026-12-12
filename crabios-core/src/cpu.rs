@@ -19,15 +19,7 @@ pub const CODE64_SELECTOR: u16 = 0x18;
 /// Flat data selector, identical in the payload GDT and the shim GDT.
 pub const DATA_SELECTOR: u16 = 0x10;
 
-/// Same layout as `shim_gdt` in `shim16.S`.
-static GDT: [u64; 6] = [
-    0x0000_0000_0000_0000, // 0x00: null
-    0x00CF_9A00_0000_FFFF, // 0x08: 32-bit flat code
-    0x00CF_9200_0000_FFFF, // 0x10: flat data
-    0x00AF_9A00_0000_FFFF, // 0x18: 64-bit code
-    0x0000_9A0F_0000_FFFF, // 0x20: 16-bit code, base 0xF0000
-    0x0000_9200_0000_FFFF, // 0x28: 16-bit data, base 0
-];
+use crate::gdt::GDT;
 
 #[repr(C, packed)]
 struct DescriptorPointer {

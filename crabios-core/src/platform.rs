@@ -30,6 +30,41 @@ pub trait LegacyRegion {
     fn make_fseg_read_only(&self);
 }
 
+/// Default adapter for embedders without their own chipset driver.
+pub(crate) struct IntelPam;
+
+/// PAM0 bits 5:4 route F-segment reads and writes to DRAM.
+#[repr(u8)]
+enum PamMode {
+    ReadOnly = 0x10,
+    ReadWrite = 0x30,
+}
+
+impl IntelPam {
+    fn set_mode(&self, mode: PamMode) {
+        use crabefi_drivers::drivers::pci::{self, PciAddress};
+
+        let bridge = PciAddress::new(0, 0, 0, 0);
+        let pam0 = match pci::read_config_u32(bridge, 0) {
+            0x29C0_8086 => 0x90, // Q35 MCH
+            0x1237_8086 => 0x59, // i440FX PMC
+            _ => return,         // Assume the embedder already routed the F-segment to RAM.
+        };
+        let val = pci::read_config_u8(bridge, pam0);
+        pci::write_config_u8(bridge, pam0, (val & !0x30) | mode as u8);
+    }
+}
+
+impl LegacyRegion for IntelPam {
+    fn make_fseg_writable(&self) {
+        self.set_mode(PamMode::ReadWrite);
+    }
+
+    fn make_fseg_read_only(&self) {
+        self.set_mode(PamMode::ReadOnly);
+    }
+}
+
 /// Serial console used for `INT 10h` output mirroring, `INT 16h` input and
 /// `crabios` diagnostics.
 pub enum Console {
@@ -61,6 +96,22 @@ impl PhysRange {
         } else {
             None
         }
+    }
+
+    pub(crate) fn from_size(start: u64, size: u64) -> Option<Self> {
+        Self::new(start, start.checked_add(size)?)
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    pub(crate) fn size(self) -> u64 {
+        self.end - self.start
     }
 
     /// Inclusive start address.

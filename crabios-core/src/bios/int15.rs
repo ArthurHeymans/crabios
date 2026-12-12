@@ -1,6 +1,17 @@
 //! `INT 15h` System Services (E820 memory map, extended memory size, A20 gate).
 
-use zerocopy::IntoBytes;
+use crabefi_memmap::RegionType;
+use zerocopy::little_endian::{U32, U64};
+use zerocopy::{Immutable, IntoBytes};
+
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct E820Entry {
+    base: U64,
+    length: U64,
+    kind: U32,
+}
+const _: () = assert!(size_of::<E820Entry>() == 20);
 
 use crate::bios::e820;
 use crate::bregs::Bregs;
@@ -18,19 +29,35 @@ pub fn handle(regs: &mut Bregs) {
                 regs.set_cf();
                 return;
             }
-            let Some((entry, next)) = e820::get(regs.ebx as usize) else {
+            let map = e820::regions();
+            let index = regs.ebx as usize;
+            let Some(region) = map.get(index) else {
                 regs.set_ah(0x86);
                 regs.set_cf();
                 return;
             };
             let dst_phys = Bregs::far_to_phys(regs.es, regs.di());
+            let entry = E820Entry {
+                base: U64::new(region.base),
+                length: U64::new(region.size),
+                kind: U32::new(match region.region_type {
+                    RegionType::Ram => 1,
+                    RegionType::AcpiReclaimable => 3,
+                    RegionType::AcpiNvs => 4,
+                    _ => 2,
+                }),
+            };
             let bytes = entry.as_bytes();
             // SAFETY: the caller passed an ES:DI buffer of at least ECX >= 20 bytes.
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_phys as *mut u8, bytes.len());
             }
             regs.eax = SMAP_SIGNATURE;
-            regs.ebx = next as u32;
+            regs.ebx = if index + 1 == map.len() {
+                0
+            } else {
+                regs.ebx + 1
+            };
             regs.ecx = bytes.len() as u32;
             regs.clear_cf();
         }

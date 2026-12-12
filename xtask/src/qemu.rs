@@ -62,7 +62,13 @@ pub fn usb(path: &Path, controller: &str) -> Vec<String> {
 /// Run `s`, returning its serial log. Panics with the log on failure.
 pub fn run(s: &Scenario, out_dir: &Path) -> String {
     let log_path = out_dir.join(format!("{}.serial.log", s.name));
-    let _ = fs::remove_file(&log_path);
+    for path in std::iter::once(&log_path).chain(s.screendump.iter()) {
+        if let Err(e) = fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("cannot remove {}: {e}", path.display());
+        }
+    }
     println!("==> QEMU scenario `{}`", s.name);
 
     let mut child = Command::new("qemu-system-x86_64")
@@ -100,16 +106,27 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
         sleep(Duration::from_millis(100));
     };
 
-    if let Some(stdin) = child.stdin.as_mut() {
+    // HMP executes commands in order. Waiting for quit also waits for the dump.
+    let stdin = child.stdin.as_mut().expect("piped QEMU monitor");
+    let monitor = (|| {
         if outcome.is_ok()
             && let Some(path) = &s.screendump
         {
-            let _ = writeln!(stdin, "screendump {}", path.display());
-            sleep(Duration::from_secs(1));
+            writeln!(stdin, "screendump \"{}\"", path.display())?;
         }
-        let _ = writeln!(stdin, "quit");
+        writeln!(stdin, "quit")
+    })();
+    if monitor.is_err() {
+        let _ = child.kill();
     }
-    let _ = child.wait();
+    let status = child.wait().expect("wait for QEMU");
+    if outcome.is_ok() {
+        monitor.expect("write to QEMU monitor");
+        assert!(status.success(), "QEMU exited with {status}");
+        if let Some(path) = &s.screendump {
+            assert!(path.is_file(), "missing fresh dump {}", path.display());
+        }
+    }
     let log = read_log();
 
     let missing: Vec<&String> = s

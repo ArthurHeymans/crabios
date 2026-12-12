@@ -21,8 +21,41 @@ startup_64:
     leaq msg_rsdp(%rip), %rbx
     call puts
 1:
-    cmpb $0, 0x1E8(%r12)                /* boot_params.e820_entries */
+    /* Check every 20-byte descriptor, including Q35's high ECAM reservation. */
+    movzbl 0x1E8(%r12), %ecx
+    testl %ecx, %ecx
+    jz 2f
+    cmpl $128, %ecx
+    ja 2f
+    leaq 0x2d0(%r12), %rdi
+    xorl %eax, %eax                     /* previous end */
+    xorl %edx, %edx                     /* RAM and ECAM seen */
+6:
+    cmpq %rax, (%rdi)
+    jb 2f
+    movq (%rdi), %rax
+    cmpq $0, 8(%rdi)
     je 2f
+    addq 8(%rdi), %rax
+    jc 2f
+    cmpl $1, 16(%rdi)
+    jne 7f
+    orb $1, %dl
+7:
+    cmpl $2, 16(%rdi)
+    jne 8f
+    movl $0xb0000000, %esi
+    cmpq %rsi, (%rdi)
+    ja 8f
+    movl $0xc0000000, %esi
+    cmpq %rsi, %rax
+    jb 8f
+    orb $2, %dl
+8:
+    addq $20, %rdi
+    loop 6b
+    cmpb $3, %dl
+    jne 2f
     leaq msg_e820(%rip), %rbx
     call puts
 2:

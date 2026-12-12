@@ -50,9 +50,41 @@ pub struct ShimHeader {
     pub boot_16_entry: u16,
 }
 
-const _: () = assert!(core::mem::offset_of!(ShimHeader, idt_limit) == 0x1E);
-const _: () = assert!(core::mem::offset_of!(ShimHeader, entry_int08) == 0x28);
-const _: () = assert!(core::mem::offset_of!(ShimHeader, boot_16_entry) == 0x46);
+#[allow(non_upper_case_globals)]
+mod layout {
+    use super::{Bregs, ShimHeader};
+    use core::mem::offset_of;
+
+    include!(concat!(env!("OUT_DIR"), "/offsets.rs"));
+
+    const _: () = {
+        assert!(size_of::<Bregs>() == BR_SIZE);
+        assert!(offset_of!(Bregs, a20) == BR_A20);
+        assert!(offset_of!(Bregs, resume) == BR_RESUME);
+        assert!(offset_of!(ShimHeader, cr3) == hdr_cr3);
+        assert!(offset_of!(ShimHeader, dispatch_fn) == hdr_dispatch_fn);
+        assert!(offset_of!(ShimHeader, stack_top) == hdr_stack_top);
+        assert!(offset_of!(ShimHeader, idt_limit) == hdr_idtr);
+        assert!(offset_of!(ShimHeader, idt_base) == hdr_idtr + 2);
+        assert!(offset_of!(ShimHeader, boot_16_entry) == hdr_boot16);
+    };
+
+    macro_rules! check_entries {
+        ($($entry:ident => $symbol:ident),* $(,)?) => {
+            $(const _: () = assert!(offset_of!(ShimHeader, $entry) == $symbol);)*
+        };
+    }
+    check_entries! {
+        entry_int08 => hdr_int08, entry_int09 => hdr_int09,
+        entry_int10 => hdr_int10, entry_int11 => hdr_int11,
+        entry_int12 => hdr_int12, entry_int13 => hdr_int13,
+        entry_int15 => hdr_int15, entry_int16 => hdr_int16,
+        entry_int19 => hdr_int19, entry_int1a => hdr_int1a,
+        entry_iret => hdr_iret, entry_irq_master => hdr_irq_master,
+        entry_irq7 => hdr_irq7, entry_irq_slave => hdr_irq_slave,
+        entry_irq15 => hdr_irq15,
+    }
+}
 
 /// Static data placed after the shim in the F-segment.
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,9 +99,6 @@ pub struct FsegData {
 pub enum InstallError {
     /// The shim does not fit into the F-segment.
     TooLarge,
-    /// The PML4 is above 4 GiB and unreachable from the 32-bit trampoline.
-    #[cfg(target_arch = "x86_64")]
-    Pml4Above4G,
     /// Data written to `0xF0000` did not read back: the F-segment is not
     /// writable RAM on this platform (provide a [`LegacyRegion`]).
     FsegNotWritable,
@@ -101,24 +130,20 @@ impl FsegWriter {
     }
 }
 
-/// Built-in F-segment control for chipsets with known PAM registers
-/// (Intel Q35/ICH9 and i440FX, as emulated by QEMU).
-fn builtin_pam(write: bool) {
-    use crabefi_drivers::drivers::pci::{self, PciAddress};
+/// Restore write protection on both successful installation and early return.
+struct WritableFseg<'a>(&'a dyn LegacyRegion);
 
-    let host_bridge = PciAddress::new(0, 0, 0, 0);
-    let vendor = pci::read_config_u16(host_bridge, 0x00);
-    let device = pci::read_config_u16(host_bridge, 0x02);
-    let pam0 = match (vendor, device) {
-        (0x8086, 0x29C0) => 0x90, // Q35 MCH
-        (0x8086, 0x1237) => 0x59, // i440FX PMC
-        _ => return,
-    };
-    // PAM0[5:4] controls 0xF0000..0xFFFFF: 0b11 = read/write DRAM,
-    // 0b01 = read-only DRAM (writes go to ROM and are dropped).
-    let mode = if write { 0x30 } else { 0x10 };
-    let val = pci::read_config_u8(host_bridge, pam0);
-    pci::write_config_u8(host_bridge, pam0, (val & !0x30) | mode);
+impl<'a> WritableFseg<'a> {
+    fn unlock(region: &'a dyn LegacyRegion) -> Self {
+        region.make_fseg_writable();
+        Self(region)
+    }
+}
+
+impl Drop for WritableFseg<'_> {
+    fn drop(&mut self) {
+        self.0.make_fseg_read_only();
+    }
 }
 
 fn checksum_ok(bytes: &[u8]) -> bool {
@@ -181,21 +206,14 @@ pub struct LegacyTables {
 pub fn install(
     #[cfg(target_arch = "x86_64")] pml4_phys: u64,
     dispatch_fn: extern "C" fn(&mut Bregs),
-    legacy_region: Option<&dyn LegacyRegion>,
+    legacy_region: &dyn LegacyRegion,
     tables: &LegacyTables,
 ) -> Result<(ShimHeader, FsegData), InstallError> {
     if SHIM16_BIN.len() > FSEG_SIZE / 2 {
         return Err(InstallError::TooLarge);
     }
-    #[cfg(target_arch = "x86_64")]
-    if pml4_phys > u32::MAX as u64 {
-        return Err(InstallError::Pml4Above4G);
-    }
 
-    match legacy_region {
-        Some(region) => region.make_fseg_writable(),
-        None => builtin_pam(true),
-    }
+    let _writable = WritableFseg::unlock(legacy_region);
 
     let (idt_limit, idt_base) = crate::cpu::idt_pointer();
     let stack_top =
@@ -207,12 +225,6 @@ pub fn install(
         core::ptr::copy_nonoverlapping(SHIM16_BIN.as_ptr(), FSEG_BASE as *mut u8, SHIM16_BIN.len());
         let fseg = core::slice::from_raw_parts(FSEG_BASE as *const u8, SHIM16_BIN.len());
         if fseg != SHIM16_BIN {
-            // Relock before returning: the embedder may keep running after
-            // an install error, and must not inherit a writable F-segment.
-            match legacy_region {
-                Some(region) => region.make_fseg_read_only(),
-                None => builtin_pam(false),
-            }
             return Err(InstallError::FsegNotWritable);
         }
 
@@ -250,11 +262,6 @@ pub fn install(
             Some(off) => log::info!("SMBIOS entry point copied to {:#x}", FSEG_BASE + off as u64),
             None => log::warn!("SMBIOS entry point at {:#x} is invalid; not exposed", addr),
         }
-    }
-
-    match legacy_region {
-        Some(region) => region.make_fseg_read_only(),
-        None => builtin_pam(false),
     }
 
     Ok((hdr, data))

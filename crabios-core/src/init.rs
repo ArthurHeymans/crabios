@@ -16,8 +16,8 @@
 //! are loggable on the *configured* console. `install` then executes the
 //! plan; the only errors it can return are shim-install failures, after
 //! takeover. A few optional inputs deliberately degrade in `install`
-//! instead of erroring: invalid ECAM regions fall back to legacy PCI
-//! access, invalid framebuffer parameters are filtered by display init.
+//! instead of erroring: rejected explicit ECAM disables PCI access, and
+//! display init filters invalid framebuffer parameters.
 //!
 //! The one inherently silent failure is an invalid configured console
 //! itself: with no usable console there is no channel to report it on, and
@@ -45,12 +45,11 @@ use crate::shim16::{self, InstallError as ShimInstallError};
 /// Maximum caller-supplied firmware regions. Together with the low-memory
 /// reservation and the BIOS pool they must fit `e820::MAX_RESERVATIONS`.
 pub const MAX_FIRMWARE_REGIONS: usize = 6;
-const MAX_PROTECTED: usize = 1 + MAX_FIRMWARE_REGIONS;
+const MAX_PROTECTED: usize = bios::e820::MAX_RESERVATIONS;
 const MAX_RESERVED: usize = 2 + MAX_FIRMWARE_REGIONS;
 // The layout arithmetic above assumes the E820 builder accepts this many
 // reservations; fail compilation if that ever changes underneath us.
 const _: () = assert!(MAX_RESERVED <= bios::e820::MAX_RESERVATIONS);
-const _: () = assert!(MAX_PROTECTED <= bios::e820::MAX_RESERVATIONS);
 
 /// Legacy BIOS area reserved in E820: EBDA through the end of the F-segment.
 const LOW_RESERVED: PhysRange = match PhysRange::new(bios::EBDA_PHYS, 0x10_0000) {
@@ -145,8 +144,8 @@ fn find_reserved_pool(map: &E820Map, size: u64) -> Option<u64> {
     const MAX_END: u64 = 0x1_0000_0000; // Stay below 4 GiB for 32-bit DMA & trampoline.
 
     let mut best: Option<u64> = None;
-    for e in map.iter().filter(|e| e.kind.get() == bios::e820::E820_RAM) {
-        let r_start = e.base.get().max(MIN_BASE);
+    for e in bios::e820::ram(map) {
+        let r_start = e.start().max(MIN_BASE);
         let r_end = e.end().min(MAX_END);
         if r_end <= r_start || r_end - r_start < size {
             continue;
@@ -175,25 +174,18 @@ fn validate_console(console: &Console) -> Result<(), ConsoleError> {
 }
 
 /// Initialize the serial console. Returns the I/O-port base to publish in
-/// the BIOS Data Area, if the console is an I/O-port UART. Callers run
-/// [`validate_console`] first; the range check repeats here defensively.
-fn init_console(console: Console) -> Result<Option<u16>, ConsoleError> {
+/// the BIOS Data Area, if the console is an I/O-port UART.
+fn init_console(console: Console) -> Option<u16> {
     match console {
-        Console::None => Ok(None),
+        Console::None => None,
         Console::Uart(cfg) => {
-            if cfg.mmio && !crate::phys_range_fits(cfg.baseaddr, 8 * u64::from(cfg.regwidth.max(1)))
-            {
-                return Err(ConsoleError::InvalidConsoleUart {
-                    baseaddr: cfg.baseaddr,
-                });
-            }
             serial::init_from_config(&cfg);
-            Ok((!cfg.mmio).then_some(cfg.baseaddr as u16))
+            (!cfg.mmio).then_some(cfg.baseaddr as u16)
         }
         Console::Platform(out) => {
             // SAFETY: `out` is `'static` and lives for the firmware lifetime.
             unsafe { serial::init_from_platform_raw(out) };
-            Ok(None)
+            None
         }
     }
 }
@@ -316,9 +308,8 @@ pub struct ConsoleReady<'a> {
     com_port: Option<u16>,
 }
 
-/// After [`ConsoleReady::plan`]: every input validated and the complete
-/// memory layout computed. Still no side effects beyond the serial
-/// driver, so a `ConfigError` here is freely loggable and recoverable.
+/// After [`ConsoleReady::plan`]: the memory layout and trampoline inputs
+/// are validated. Only the serial driver has been registered.
 pub struct BootPlan<'a> {
     cfg: Config<'a>,
     plan: MemoryPlan,
@@ -363,7 +354,7 @@ impl<'a> Platform<'a> {
         if STARTED.swap(true, core::sync::atomic::Ordering::SeqCst) {
             return Err(ConsoleError::AlreadyStarted);
         }
-        let com_port = init_console(console)?;
+        let com_port = init_console(console);
         Ok(ConsoleReady {
             memory_map: self.memory_map,
             firmware_regions: self.firmware_regions,
@@ -373,8 +364,8 @@ impl<'a> Platform<'a> {
 }
 
 impl<'a> ConsoleReady<'a> {
-    /// Pure planning: validate all inputs and compute the complete memory
-    /// layout. Touches no global state.
+    /// Compute the layout without touching global state. Failure consumes the
+    /// one-shot attempt: the embedder can log and fall back, but not retry.
     pub fn plan(self, cfg: Config<'a>) -> Result<BootPlan<'a>, ConfigError> {
         #[cfg(target_arch = "x86_64")]
         if cfg.pml4_phys == 0
@@ -419,7 +410,7 @@ impl<'a> BootPlan<'a> {
             crate::allocator::TOTAL_POOL_SIZE >> 20
         );
         crate::allocator::init(pool.start());
-        bios::e820::install(self.plan.map, &self.plan.protected);
+        bios::e820::install(self.plan.map, self.plan.protected);
 
         bios::display::init(self.cfg.framebuffer);
         bios::int19::set_reset_handler(self.cfg.reset);
@@ -427,7 +418,7 @@ impl<'a> BootPlan<'a> {
         if !self.cfg.pci_ecam_regions.is_empty()
             && pci::set_ecam_regions(self.cfg.pci_ecam_regions).is_err()
         {
-            log::warn!("Invalid PCIe ECAM regions; using legacy configuration access");
+            log::warn!("Invalid explicit ECAM configuration; PCI access unavailable");
         }
         pci::init();
         pci::bind_drivers(|_| true);
@@ -453,7 +444,7 @@ impl<'a> BootPlan<'a> {
         if self.cfg.try_native_boot {
             crate::linux_boot::try_discover_and_boot(
                 self.cfg.acpi_rsdp,
-                self.cfg.framebuffer.as_ref(),
+                bios::display::framebuffer().as_ref(),
             );
         }
 
@@ -467,7 +458,7 @@ impl<'a> BootPlan<'a> {
             #[cfg(target_arch = "x86_64")]
             self.cfg.pml4_phys,
             crate::dispatch::crabios_dispatch,
-            self.cfg.legacy_region,
+            self.cfg.legacy_region.unwrap_or(&crate::platform::IntelPam),
             &tables,
         )?;
         bios::int10::set_fseg_data(fseg_data);
@@ -543,9 +534,9 @@ mod tests {
             let entry = plan
                 .map
                 .iter()
-                .find(|e| e.base.get() <= probe && probe < e.end())
+                .find(|e| e.base <= probe && probe < e.base + e.size)
                 .expect("probe inside a mapped entry");
-            assert_eq!(entry.kind.get(), bios::e820::E820_RESERVED);
+            assert_eq!(entry.region_type, crabefi_memmap::RegionType::Reserved);
         }
 
         // Below the 16 MiB pool floor there is no placement: the pure
@@ -574,7 +565,7 @@ mod tests {
 
         // One-shot claim happens at the console stage; an invalid PML4
         // is then rejected by the pure plan stage.
-        let one = [ram(0, 0x1000)];
+        let one = [ram(0, 64 << 20)];
         let ready = Platform::new(&one, &[]).console(Console::None).unwrap();
         #[cfg(target_arch = "x86_64")]
         assert_eq!(

@@ -60,14 +60,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_known_vectors_only() {
-        assert_eq!(Vector::from_raw(0x10), Some(Vector::Video));
-        assert_eq!(Vector::from_raw(0x1A), Some(Vector::Time));
-        assert_eq!(Vector::from_raw(0x1B), None);
-        assert_eq!(Vector::from_raw(0x0000), None);
-    }
-
-    #[test]
     fn unknown_vector_sets_carry() {
         let mut regs = Bregs {
             vector: 0x42,

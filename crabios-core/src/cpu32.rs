@@ -7,14 +7,7 @@ use spin::Once;
 // Same layout as `shim_gdt` in `shim16.S` and `cpu.rs`.
 const CODE_SELECTOR: u16 = 0x08;
 const DATA_SELECTOR: u16 = 0x10;
-static GDT: [u64; 6] = [
-    0x0000_0000_0000_0000, // 0x00: null
-    0x00CF_9A00_0000_FFFF, // 0x08: 32-bit flat code
-    0x00CF_9200_0000_FFFF, // 0x10: flat data
-    0x00AF_9A00_0000_FFFF, // 0x18: 64-bit code (unused in 32-bit mode)
-    0x0000_9A0F_0000_FFFF, // 0x20: 16-bit code, base 0xF0000
-    0x0000_9200_0000_FFFF, // 0x28: 16-bit data, base 0
-];
+use crate::gdt::GDT;
 
 #[repr(C, packed)]
 struct DescriptorPointer {

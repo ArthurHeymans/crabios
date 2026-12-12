@@ -588,12 +588,7 @@ boot_rm16:
  * ========================================================================= */
 .align 8
 shim_gdt:
-    .quad 0x0000000000000000    /* 0x00: Null */
-    .quad 0x00CF9A000000FFFF    /* 0x08: 32-bit flat code */
-    .quad 0x00CF92000000FFFF    /* 0x10: 32/64-bit flat data */
-    .quad 0x00AF9A000000FFFF    /* 0x18: 64-bit long-mode code */
-    .quad 0x00009A0F0000FFFF    /* 0x20: 16-bit PM code (base 0xF0000, limit 64K) */
-    .quad 0x000092000000FFFF    /* 0x28: 16-bit PM data (base 0x00000, limit 64K) */
+    .incbin "gdt.bin"
 shim_gdt_end:
 
 shim_gdt_ptr32:

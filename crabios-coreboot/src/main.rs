@@ -110,11 +110,11 @@ pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
 
     // SAFETY: coreboot supplied the table pointer and referenced tables in
     // identity-mapped memory; the fallback scan uses fixed BIOS locations.
-    let cb = unsafe { tables::parse_tables(coreboot_table_hint as u64) };
-    let ecam = cb
-        .acpi_rsdp
-        .map(|addr| unsafe { tables::mcfg_regions(addr) })
-        .unwrap_or_default();
+    let cb = unsafe {
+        tables::parse_tables::<{ crabios_core::MAX_PLATFORM_REGIONS + 1 }>(
+            coreboot_table_hint as u64,
+        )
+    };
 
     let fw_start = (&raw const __firmware_start) as u64;
     let fw_end = (&raw const __firmware_end) as u64;
@@ -124,6 +124,10 @@ pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
         Platform::new(cb.memory_map.as_slice(), &windows)
             .console(Console::Uart(cb.serial.unwrap_or(DEFAULT_SERIAL))),
     );
+    let ecam = cb
+        .acpi_rsdp
+        .map(|addr| unsafe { tables::mcfg_regions(addr) })
+        .unwrap_or_default();
     let plan = unwrap_stage(ready.plan(Config {
         time: TimeSource::CalibrateTsc,
         framebuffer: cb.framebuffer,
