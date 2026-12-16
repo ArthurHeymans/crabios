@@ -20,7 +20,7 @@ Platform::new(memory_map, firmware_regions)
     .boot()
 ```
 
-`console` registers the serial driver and claims the one-shot init slot. `plan` has no side effects. It checks the inputs that decide the memory layout, such as region counts, pool placement, and the PML4 address, and it computes the layout. `install` carries out the plan and takes over the GDT and IDT. Some optional inputs fall back instead of failing at this stage. A missing ECAM range selects legacy PCI config access. A rejected ECAM range turns PCI access off. Display setup drops a framebuffer with invalid parameters. `boot` never returns.
+`console` registers the serial driver and claims the one-shot init slot. `plan` has no side effects. It checks the inputs that decide the memory layout, such as region counts, pool placement, and the PML4 address, and it computes the layout. `install` carries out the plan and takes over the GDT and IDT. Some optional inputs fall back instead of failing at this stage. A missing ECAM range selects legacy PCI config access. A rejected ECAM range turns PCI access off. Display setup drops a framebuffer with invalid parameters. If the 16-bit shim cannot be installed, `install` returns `InstallError::Shim`. The exception is x86-64 with direct Linux boot enabled: crabios logs the error and continues with direct Linux entries only. `boot` finds the boot entries and boots one. It never returns.
 
 Each fallible stage returns its own error type. The types are `ConsoleError`, `ConfigError`, and `InstallError`. crabios does not halt on these errors. The embedder decides what to log and when to stop, on the console from the first stage.
 

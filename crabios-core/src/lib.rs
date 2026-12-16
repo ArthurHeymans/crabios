@@ -25,6 +25,7 @@ extern crate alloc;
 
 pub(crate) mod allocator;
 pub(crate) mod bios;
+pub(crate) mod boot;
 pub(crate) mod bregs;
 #[cfg_attr(target_arch = "x86", path = "cpu32.rs")]
 pub(crate) mod cpu;

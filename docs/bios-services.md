@@ -10,13 +10,17 @@
 | `INT 13h` | Disks from `crabefi-drivers` with 512-byte sectors. The drivers cover NVMe, AHCI and SATA, SDHCI, and USB mass storage. Supports `AH=00h` to `04h`, `08h`, `0Ch`, `0Dh`, `10h`, `11h`, `15h`, and EDD 1.1 at `41h` to `44h`, `47h`, and `48h`. EDD includes 64-bit flat DAP buffers. |
 | `INT 15h` | Memory size and map at `AX=E820h`, `AX=E801h`, and `AH=88h`. A20 gate control at `AX=2400h` to `2403h`. |
 | `INT 16h` | Keyboard input from the BDA buffer at `AH=00h` to `03h`, `05h`, `09h`, and `10h` to `12h`. Input comes from PS/2, USB HID, and the serial console. The serial path decodes ANSI cursor and function keys. |
-| `INT 19h` | Boot. Loads the first drive with an MBR signature to `0000:7C00`. If no drive has one, crabios waits for a key or for 60 seconds, then calls the platform reset handler. It halts if the platform has no reset handler. |
+| `INT 19h` | Boot. Loads sector 0 of the first drive that has the boot signature and boot code to `0000:7C00`. A GPT protective MBR with an empty code area does not count. If no drive boots, crabios waits for a key or for 60 seconds, then calls the platform reset handler. It halts if the platform has no reset handler. |
 | `INT 1Ah` | Tick counter at `AH=00h` and `01h`. RTC time and date at `AH=02h` to `05h`. PCI BIOS at `AX=B101h` to `B103h` and `B108h` to `B10Dh`. |
 
 ## Limits
 
 The i686 build can only reach physical addresses below 4 GiB. E820 can still report memory above 4 GiB. `INT 13h` rejects flat buffers outside the 32-bit address space. Device MMIO must sit below 4 GiB.
 
-## Direct Linux boot
+## Boot entries
 
-On x86-64 the default `native-boot` feature changes the boot order. crabios first looks for a Linux kernel on GPT and MBR partitions. It reads FAT, and ext4 with the `ext4` feature. It finds kernels from BLS entries and from `grub.cfg`, and boots a kernel directly with `crabefi-boot`. It uses the MBR boot path if it finds no kernel. The i686 build always uses the MBR path.
+After the services are installed, `Installed::boot` collects the boot entries. Each BIOS drive whose sector 0 has the boot signature and boot code is an MBR entry. crabios names the entry after the boot loader when sector 0 carries its name: GRUB, SYSLINUX, EXTLINUX, or ISOLINUX.
+
+On x86-64 the default `native-boot` feature adds direct Linux entries ahead of the MBR entries. crabios looks for kernels on GPT and MBR partitions. It reads FAT, and ext4 with the `ext4` feature. It takes entries from BLS and from `grub.cfg`, and keeps an entry only if its kernel and every initrd exist. It boots a chosen kernel directly with `crabefi-boot`. The i686 build has MBR entries only.
+
+crabios boots the first entry that starts. If an entry fails to load, it tries the next.

@@ -105,7 +105,7 @@
 1 <alloc::vec::Vec<crabefi_drivers::drivers::usb::xhci::bulk::InterruptPoll>>::swap_remove  # heap exhaustion (2 MiB BIOS heap)
 1 <alloc::vec::Vec<u8>>::with_capacity_in  # heap exhaustion (2 MiB BIOS heap)
 2 alloc::boxed::box_new_uninit  # heap exhaustion (2 MiB BIOS heap)
-1 alloc::fmt::format  # heap exhaustion (2 MiB BIOS heap)
+1 alloc::fmt::format::format_inner  # heap exhaustion (2 MiB BIOS heap)
 1 alloc::vec::from_elem_global::<u8>  # heap exhaustion (2 MiB BIOS heap)
 1 crabefi_drivers::drivers::keyboard_common::register  # RefCell borrow of keyboard_common::DEVICES when a USB keyboard appears at runtime; never re-entered
 1 crabios_core::bios::int19::enable_keyboard_irq  # inlined crabefi RefCell borrow (keyboard_common::DEVICES) in wait_until_settled; never re-entered

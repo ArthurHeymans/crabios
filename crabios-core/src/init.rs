@@ -226,8 +226,8 @@ pub struct Config<'a> {
     /// the 16-bit <-> 64-bit BIOS trampoline.
     #[cfg(target_arch = "x86_64")]
     pub pml4_phys: u64,
-    /// x86-64 `native-boot` feature: try BLS/GRUB Linux boot via
-    /// `crabefi-boot` before falling back to legacy MBR boot.
+    /// x86-64 `native-boot` feature: offer BLS/GRUB Linux entries, booted
+    /// directly via `crabefi-boot`, ahead of legacy MBR boot.
     #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
     pub try_native_boot: bool,
 }
@@ -317,7 +317,8 @@ pub struct BootPlan<'a> {
 }
 
 /// After [`BootPlan::install`]: drivers enumerated, 16-bit shim and IVT
-/// installed. The only remaining transition is [`Installed::boot`];
+/// installed, nothing booted yet. The only remaining transition is
+/// [`Installed::boot`];
 /// dropping this token without booting leaves the IVT live, so embedders
 /// must either boot or not start — it is `#[must_use]`.
 ///
@@ -327,6 +328,7 @@ pub struct BootPlan<'a> {
 /// thread would lose that affinity while looking perfectly safe.
 #[must_use = "crabios services are installed; call .boot()"]
 pub struct Installed {
+    search: crate::boot::Search,
     _private: Private,
     _thread_affinity: core::marker::PhantomData<alloc::rc::Rc<()>>,
 }
@@ -387,9 +389,7 @@ impl<'a> ConsoleReady<'a> {
 
 impl<'a> BootPlan<'a> {
     /// Execute the plan: descriptor tables, BDA, timer, heap/pool, final
-    /// E820 map, drivers, shim, IVT. On x86-64 with `native-boot`, a
-    /// direct Linux boot may happen inside this stage (it never returns
-    /// on success).
+    /// E820 map, drivers, shim, IVT.
     pub fn install(self) -> Result<Installed, InstallError> {
         cpu::init();
         bios::init_bda(self.com_port);
@@ -442,45 +442,72 @@ impl<'a> BootPlan<'a> {
         // `kbd::poll_devices` reads it alongside USB HID keyboards.
         keyboard_common::init();
 
-        #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
-        if self.cfg.try_native_boot {
-            crate::linux_boot::try_discover_and_boot(
-                self.cfg.acpi_rsdp,
-                bios::display::framebuffer().as_ref(),
-            );
-        }
-
         bios::set_hard_disk_count(bios::int13::init_drives());
 
         let tables = shim16::LegacyTables {
             acpi_rsdp: self.cfg.acpi_rsdp,
             smbios_entry: self.cfg.smbios_entry,
         };
-        let (hdr, fseg_data) = shim16::install(
+        let shim = shim16::install(
             #[cfg(target_arch = "x86_64")]
             self.cfg.pml4_phys,
             crate::dispatch::crabios_dispatch,
             self.cfg.legacy_region.unwrap_or(&crate::platform::IntelPam),
             &tables,
-        )?;
-        bios::int10::set_fseg_data(fseg_data);
-        bios::install_ivt(&hdr);
-        bios::pic::init();
-        log::info!("Installed 16-bit BIOS shim at 0xF0000 and initialized IVT/BDA/PIC");
+        );
+
+        #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
+        let search = match (self.cfg.try_native_boot, shim) {
+            (true, Ok(shim)) => {
+                install_legacy(shim);
+                crate::boot::Search::LinuxThenMbr {
+                    acpi_rsdp: self.cfg.acpi_rsdp,
+                }
+            }
+            // Direct Linux boot needs none of the real-mode services.
+            (true, Err(e)) => {
+                log::error!(
+                    "Cannot install the 16-bit shim ({e:?}); offering direct Linux boot only"
+                );
+                crate::boot::Search::LinuxOnly {
+                    acpi_rsdp: self.cfg.acpi_rsdp,
+                }
+            }
+            (false, shim) => {
+                install_legacy(shim?);
+                crate::boot::Search::Mbr
+            }
+        };
+        #[cfg(not(all(feature = "native-boot", target_arch = "x86_64")))]
+        let search = {
+            install_legacy(shim?);
+            crate::boot::Search::Mbr
+        };
 
         Ok(Installed {
+            search,
             _private: Private(()),
             _thread_affinity: core::marker::PhantomData,
         })
     }
 }
 
+/// Point the IVT at the installed shim and start the PIC.
+fn install_legacy((hdr, fseg_data): (shim16::ShimHeader, shim16::FsegData)) {
+    bios::int10::set_fseg_data(fseg_data);
+    bios::install_ivt(&hdr);
+    bios::pic::init();
+    log::info!("Installed 16-bit BIOS shim at 0xF0000 and initialized IVT/BDA/PIC");
+}
+
 impl Installed {
-    /// Boot the first bootable MBR disk via `INT 19h`. Never returns: on
-    /// success the bootloader runs; otherwise the reset handler (required
-    /// by [`Config`]) takes over.
+    /// Find the boot entries (direct Linux entries with `native-boot`,
+    /// then BIOS drives with boot code) and boot the first that starts.
+    /// Never returns: if nothing boots, the reset handler (required by
+    /// [`Config`]) takes over.
     pub fn boot(self) -> ! {
-        bios::int19::boot_first_disk()
+        let entries = crate::boot::discover(self.search);
+        crate::boot::boot_in_order(&entries, 0)
     }
 }
 
