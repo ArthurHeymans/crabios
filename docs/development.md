@@ -1,0 +1,57 @@
+# Development
+
+## Prerequisites
+
+You need the following tools:
+
+- the Rust nightly toolchain pinned in `rust-toolchain.toml`
+- GNU `as`, `ld`, `objcopy`, and `objdump` from binutils
+- `qemu-system-x86_64`, `cbfstool`, `zstd`, `mkfs.fat` from dosfstools, `mtools`, and `syslinux`, for the QEMU tests
+
+## Verification
+
+Run `cargo xtask` from the repository root. CI runs four verification tiers. `verify fast` runs format checks, Clippy, and unit tests. `verify qemu` runs the abort audit and all QEMU scenarios on both architectures. `verify miri` runs the host tests under Miri. `verify full` runs all three.
+
+```bash
+cargo xtask verify fast
+cargo xtask verify qemu
+cargo xtask verify full
+```
+
+Other useful commands:
+
+```bash
+# Build, audit, and run all QEMU scenarios.
+cargo xtask test-qemu
+
+# Run two scenarios only. The choices are bios, lfb, syslinux, and native.
+cargo xtask test-qemu bios native
+
+# Build the x86-64 coreboot ROMs in target/qemu/.
+cargo xtask build
+
+# Build the i686 ROMs, test them, and lint the i686 build.
+cargo xtask build --arch i686
+cargo xtask test-qemu --arch i686
+cargo xtask clippy --arch i686
+```
+
+## QEMU scenarios
+
+| Scenario | What it boots | What it checks |
+| --- | --- | --- |
+| `bios` | A real-mode test program from NVMe, with AHCI and USB disks attached | Every service in [BIOS services](bios-services.md), full and wrapped stacks, timer ticks, nested BIOS calls during a blocking `INT 16h`, A20, ACPI and SMBIOS tables, 400 reads per disk, and USB writes |
+| `lfb` | The same test program, with the coreboot linear framebuffer | VBE calls and text on the framebuffer, checked with a screenshot |
+| `syslinux` | SYSLINUX from a FAT disk | SYSLINUX reaches its prompt and its timeout expires |
+| `native` | A GPT disk with a FAT partition, a BLS entry, and a small bzImage. x86-64 only. | Direct Linux boot. The kernel receives the RSDP and the E820 map. |
+| `highmem` | The BIOS test program with 5 GiB of RAM. i686 only. | E820 reports RAM above 4 GiB. `INT 13h` rejects a flat transfer above 4 GiB or across that boundary. |
+
+[`firmware/README.md`](../firmware/README.md) describes the base coreboot ROMs and how to rebuild them.
+
+The animation in the README comes from QEMU screendumps taken every 200 ms during the `syslinux` setup, with a `syslinux.cfg` whose only `SAY` line is the text on screen and with `TIMEOUT 0`. The QEMU placeholder frames before the guest initializes the display and the duplicate frames are dropped. The three guest screen states that remain are blank, banner, and prompt. They play as a 4.3 second loop in `docs/images/boot-to-syslinux.gif`, cropped to the top of the 720x400 VGA text screen.
+
+## Abort audit
+
+The release payload builds with `-C panic=immediate-abort`. A panic becomes a `ud2` instruction, and the IDT reports it. At build time `xtask` checks the release image for abort sites. It walks the call graph from the BIOS dispatcher and follows linker relocations to find calls through data pointers. It compares each abort site against [`xtask/panic-audit-allowlist.txt`](../xtask/panic-audit-allowlist.txt). The allowlist names the function, counts its sites, and says why each site is acceptable. A new, extra, or stale site fails the build.
+
+The BIOS runtime still has abort sites. Most are in the shared USB and xHCI drivers, in HID parsing, or on heap exhaustion. The rest are `RefCell` borrow checks. Those checks cannot fail because a BIOS call never re-enters the dispatcher. Calls through trait objects and boxed async tasks do not appear in a plain call graph, so [`xtask/src/audit.rs`](../xtask/src/audit.rs) lists those targets by hand. Add a new runtime target there. The audit catches unreviewed abort sites. It does not prove that a site is reachable or unreachable.
