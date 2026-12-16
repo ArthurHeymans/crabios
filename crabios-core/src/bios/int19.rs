@@ -47,10 +47,20 @@ pub fn boot_first_disk() -> ! {
         }
 
         log::info!("Booting from drive {:#04x}...", drive);
+        enable_keyboard_irq();
         shim16::jump_to_mbr(drive);
     }
 
     no_bootable_device()
+}
+
+/// The PS/2 driver polls with IRQ1 off in the i8042. Real-mode software
+/// gets keys through `INT 09h`, as on any PC BIOS, so finish the keyboard
+/// reset (its replies would otherwise reach the loader as keys or eat the
+/// first real key) and turn IRQ1 on before handing over.
+fn enable_keyboard_irq() {
+    crabefi_drivers::drivers::keyboard_common::wait_until_settled();
+    crabefi_drivers::drivers::keyboard::cleanup();
 }
 
 fn show(msg: &str) {

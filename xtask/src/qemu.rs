@@ -26,8 +26,18 @@ pub struct Scenario {
     /// Serial output that must all appear.
     pub expect: Vec<String>,
     pub timeout: Duration,
+    /// Keys to press, one step after another, each once some serial output
+    /// appears.
+    pub keys: &'static [Keys],
     /// Save a screenshot here once `done` appears.
     pub screendump: Option<PathBuf>,
+}
+
+/// QEMU `sendkey` names pressed, in order, once `after` appears on serial.
+/// They reach the guest through the emulated PS/2 keyboard.
+pub struct Keys {
+    pub after: &'static str,
+    pub send: &'static [&'static str],
 }
 
 pub fn nvme(path: &Path) -> Vec<String> {
@@ -86,8 +96,16 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
 
     let start = Instant::now();
     let read_log = || fs::read_to_string(&log_path).unwrap_or_default();
+    let mut keys = s.keys.iter().peekable();
     let outcome = loop {
         let log = read_log();
+        if let Some(k) = keys.next_if(|k| log.contains(k.after)) {
+            let stdin = child.stdin.as_mut().expect("piped QEMU monitor");
+            for key in k.send {
+                writeln!(stdin, "sendkey {key}").expect("write to QEMU monitor");
+                sleep(Duration::from_millis(200));
+            }
+        }
         if let Some(m) = FAIL_MARKERS
             .iter()
             .find(|&&m| log.contains(m) && !s.expect.iter().any(|expected| expected.starts_with(m)))

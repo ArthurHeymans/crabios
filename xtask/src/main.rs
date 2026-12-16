@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use qemu::Scenario;
+use qemu::{Keys, Scenario};
 
 const LEGACY_SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "highmem"];
 const I686_CPU: &str = "pentium3,-mmx,-sse";
@@ -321,11 +321,17 @@ fn rom<'a>(roms: &'a [(&str, PathBuf)], name: &str) -> &'a Path {
     &roms.iter().find(|(n, _)| *n == name).unwrap().1
 }
 
+/// The PS/2 key `bios_test.S` waits for in its `KBD IRQ` test.
+const BIOS_TEST_KEYS: &[Keys] = &[Keys {
+    after: "[T] KBD IRQ WAIT",
+    send: &["a"],
+}];
+
 /// Markers printed by `bios_test.S` for a full pass.
 fn bios_markers(fb: bool) -> Vec<String> {
     let mut names = vec![
-        "REBOOT", "MODE", "STACK", "INT12", "E820", "E801", "TIMER", "KBD", "NESTED", "RSDP",
-        "SMBIOS", "EDD", "STRESS", "BOUNDS", "WRITE", "A20", "PCIBIOS", "RTC",
+        "REBOOT", "MODE", "STACK", "INT12", "E820", "E801", "TIMER", "KBD", "KBD IRQ", "NESTED",
+        "RSDP", "SMBIOS", "EDD", "STRESS", "BOUNDS", "WRITE", "A20", "PCIBIOS", "RTC",
     ];
     names.push(if fb { "VBE" } else { "VGA" });
     let mut m: Vec<String> = names.iter().map(|n| format!("[T] {n} OK")).collect();
@@ -369,6 +375,7 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
             done: "[T] ALL TESTS PASSED",
             expect: bios_markers(false),
             timeout: Duration::from_secs(120),
+            keys: BIOS_TEST_KEYS,
             screendump: None,
         },
         // Linear framebuffer + VBE, text rendered to the framebuffer, and the
@@ -380,30 +387,38 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
             done: "[T] ALL TESTS PASSED",
             expect: bios_markers(true),
             timeout: Duration::from_secs(120),
+            keys: BIOS_TEST_KEYS,
             screendump: Some(out_dir.join("lfb.ppm")),
         },
         // A real bootloader: SYSLINUX from a FAT superfloppy. It only tries
         // the (missing) default kernel once `TIMEOUT 10` expires, which needs
-        // the BIOS timer to tick.
+        // the BIOS timer to tick. Then a label typed on the PS/2 keyboard
+        // reaches it through INT 09h and INT 16h.
         "syslinux" => {
             let disk = out_dir.join("syslinux.img");
             images::syslinux_disk(
                 &disk,
                 "SAY CRABIOS_SYSLINUX_SAY\nPROMPT 1\nTIMEOUT 10\nDEFAULT missing\n\
-                 LABEL missing\n  KERNEL /does-not-exist\n",
+                 LABEL missing\n  KERNEL /does-not-exist\n\
+                 LABEL typed\n  KERNEL /typed-on-ps2\n",
                 &out_dir,
             );
             Scenario {
                 name: "syslinux",
                 rom: rom(roms, "text").into(),
                 args: qemu::nvme(&disk),
-                done: "Loading /does-not-exist... failed",
+                done: "Loading /typed-on-ps2... failed",
                 expect: vec![
                     "SYSLINUX".into(),
                     "CRABIOS_SYSLINUX_SAY".into(),
                     "boot:".into(),
+                    "Loading /does-not-exist... failed".into(),
                 ],
                 timeout: Duration::from_secs(60),
+                keys: &[Keys {
+                    after: "Loading /does-not-exist... failed",
+                    send: &["t", "y", "p", "e", "d", "ret"],
+                }],
                 screendump: None,
             }
         }
@@ -436,6 +451,7 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
                     "[K] E820 OK".into(),
                 ],
                 timeout: Duration::from_secs(60),
+                keys: &[],
                 screendump: None,
             }
         }
