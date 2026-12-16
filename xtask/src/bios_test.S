@@ -274,6 +274,49 @@ test_kbd:
     jnz fail
     call pass
 
+/* ---- PS/2 key through IRQ1: xtask presses 'a' once "KBD IRQ WAIT" is
+ *      printed; a chained INT 09h hook must run and the key reach INT 16h -- */
+test_kbd_irq:
+    movw $name_kbd_irq, %si
+    cli
+    movw 0x24, %ax
+    movw %ax, old_09
+    movw 0x26, %ax
+    movw %ax, old_09+2
+    movw $int09_hook, 0x24
+    movw $0, 0x26
+    sti
+    movw $msg_kbd_wait, %si
+    call print_str
+    movw $name_kbd_irq, %si
+    xorb %ah, %ah
+    int $0x1A
+    movw %dx, tick0
+1:
+    cmpw $0, irq1_count
+    jne 2f
+    xorb %ah, %ah
+    int $0x1A
+    subw tick0, %dx
+    cmpw $182, %dx              /* about 10 seconds */
+    jb 1b
+    jmp fail
+2:
+    cli
+    movw old_09, %ax
+    movw %ax, 0x24
+    movw old_09+2, %ax
+    movw %ax, 0x26
+    sti
+    movb $0x01, %ah
+    int $0x16
+    jz fail
+    movb $0x00, %ah
+    int $0x16
+    cmpw $0x1E61, %ax
+    jne fail
+    call pass
+
 /* ---- Blocking INT 16h yields: an INT 1Ch hook stores the key from inside
  *      the timer interrupt (a nested BIOS call during the blocking call) -- */
 test_nested:
@@ -606,6 +649,10 @@ halt:
 
 /* ===================================================================== */
 
+int09_hook:
+    incw %cs:irq1_count
+    ljmp *%cs:old_09
+
 int1c_hook:
     pushw %ax
     pushw %cx
@@ -675,6 +722,8 @@ wrote_any:  .byte 0
 .align 2
 tick0:       .word 0
 hook_ticks:  .word 0
+irq1_count:  .word 0
+old_09:      .word 0, 0
 old_1c:      .word 0, 0
 stress_left: .word 0
 has_high_ram: .byte 0
@@ -705,6 +754,7 @@ name_e801:   .asciz "E801"
 name_timer:  .asciz "TIMER"
 name_kbd:    .asciz "KBD"
 name_nested: .asciz "NESTED"
+name_kbd_irq: .asciz "KBD IRQ"
 name_rsdp:   .asciz "RSDP"
 name_smbios: .asciz "SMBIOS"
 name_edd:    .asciz "EDD"
@@ -724,6 +774,7 @@ msg_tag:      .asciz "[T] "
 msg_ok:       .asciz " OK\r\n"
 msg_fail:     .asciz "[T] FAIL: "
 msg_crlf:     .asciz "\r\n"
+msg_kbd_wait: .asciz "[T] KBD IRQ WAIT\r\n"
 msg_all_pass: .asciz "[T] ALL TESTS PASSED\r\n"
 
 .align 16

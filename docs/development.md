@@ -40,9 +40,9 @@ cargo xtask clippy --arch i686
 
 | Scenario | What it boots | What it checks |
 | --- | --- | --- |
-| `bios` | A real-mode test program from NVMe, with AHCI and USB disks attached | Every service in [BIOS services](bios-services.md), full and wrapped stacks, timer ticks, nested BIOS calls during a blocking `INT 16h`, A20, ACPI and SMBIOS tables, 400 reads per disk, and USB writes |
+| `bios` | A real-mode test program from NVMe, with AHCI and USB disks attached | Every service in [BIOS services](bios-services.md), full and wrapped stacks, timer ticks, a PS/2 key pressed with QEMU `sendkey` that must raise `INT 09h` and reach `INT 16h`, nested BIOS calls during a blocking `INT 16h`, A20, ACPI and SMBIOS tables, 400 reads per disk, and USB writes |
 | `lfb` | The same test program, with the coreboot linear framebuffer | VBE calls and text on the framebuffer, checked with a screenshot |
-| `syslinux` | SYSLINUX from a FAT disk | SYSLINUX reaches its prompt and its timeout expires |
+| `syslinux` | SYSLINUX from a FAT disk | SYSLINUX reaches its prompt and its timeout expires. Then a label typed on the PS/2 keyboard with QEMU `sendkey` reaches SYSLINUX through `INT 16h`. |
 | `native` | A GPT disk with a FAT partition, a BLS entry, and a small bzImage. x86-64 only. | Direct Linux boot. The kernel receives the RSDP and the E820 map. |
 | `highmem` | The BIOS test program with 5 GiB of RAM. i686 only. | E820 reports RAM above 4 GiB. `INT 13h` rejects a flat transfer above 4 GiB or across that boundary. |
 

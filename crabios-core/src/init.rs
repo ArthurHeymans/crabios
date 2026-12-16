@@ -28,7 +28,7 @@
 //! global state (heap, E820 map, IVT) that cannot be torn down.
 
 use crabefi_drivers::dma::PAGE_SIZE;
-use crabefi_drivers::drivers::{keyboard, pci, serial, storage};
+use crabefi_drivers::drivers::{keyboard_common, pci, serial, storage};
 use crabefi_drivers::time;
 use crabefi_memmap::MemoryRegion;
 use heapless::Vec;
@@ -438,7 +438,9 @@ impl<'a> BootPlan<'a> {
                 storage::register_platform_block_devices(self.cfg.block_devices);
             }
         }
-        keyboard::init();
+        // Initializes the PS/2 controller and registers its keyboard, so
+        // `kbd::poll_devices` reads it alongside USB HID keyboards.
+        keyboard_common::init();
 
         #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
         if self.cfg.try_native_boot {
