@@ -30,6 +30,9 @@ cargo xtask test-qemu bios native
 # Build the x86-64 coreboot ROMs in target/qemu/.
 cargo xtask build
 
+# Record the README animation (needs ImageMagick).
+cargo xtask demo-gif
+
 # Build the i686 ROMs, test them, and lint the i686 build.
 cargo xtask build --arch i686
 cargo xtask test-qemu --arch i686
@@ -50,7 +53,7 @@ cargo xtask clippy --arch i686
 
 [`firmware/README.md`](../firmware/README.md) describes the base coreboot ROMs and how to rebuild them.
 
-The animation in the README comes from QEMU screendumps taken every 200 ms during the `syslinux` setup, with a `syslinux.cfg` whose only `SAY` line is the text on screen and with `TIMEOUT 0`. The QEMU placeholder frames before the guest initializes the display and the duplicate frames are dropped. The three guest screen states that remain are blank, banner, and prompt. They play as a 4.3 second loop in `docs/images/boot-to-syslinux.gif`, cropped to the top of the 720x400 VGA text screen.
+`cargo xtask demo-gif` records the README animation, `docs/images/boot-menu.gif`, and needs ImageMagick. It boots the text-mode ROM with the `native` disk on NVMe and a SYSLINUX disk on SATA. It waits for the menu, lets the countdown run for about a second and a half, presses Down and Enter with QEMU `sendkey`, and stops at the SYSLINUX prompt. QEMU screendumps are taken every 100 ms from crabios's first log line on. Identical consecutive screendumps become one frame that stays up for as long as the screen did not change. The blank screen while crabios looks for boot entries is cut to 0.6 seconds, and the last frame stays up for 3 seconds before the loop restarts.
 
 ## Abort audit
 

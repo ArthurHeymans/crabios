@@ -2,9 +2,9 @@
 
 crabios is a legacy x86 BIOS written in Rust. It ships as a `no_std` library, `crabios-core`, that host firmware links in, and as a standalone coreboot payload, `crabios-coreboot`. The Rust code runs in 64-bit long mode or 32-bit protected mode and provides a 16-bit real-mode BIOS interface through a small assembly shim. crabios shares its hardware drivers, memory map and framebuffer types, and Linux boot code with [CrabEFI](https://github.com/ArthurHeymans/CrabEFI).
 
-![Animation of crabios booting SYSLINUX in QEMU. The blank screen gives way to the SYSLINUX banner, then to its boot prompt.](docs/images/boot-to-syslinux.gif)
+![Animation of the crabios boot menu in QEMU. It lists a direct Linux entry and SYSLINUX and counts down from 3. Down moves the highlight to SYSLINUX and stops the countdown, Enter boots it, and SYSLINUX shows its banner and boot prompt.](docs/images/boot-menu.gif)
 
-crabios booting SYSLINUX in QEMU. SYSLINUX loads through `INT 13h`, prints through `INT 10h`, and reads the keyboard through `INT 16h`.
+The crabios boot menu in QEMU, recorded with `cargo xtask demo-gif`. It lists a kernel that crabios can boot directly and a SYSLINUX disk. Down and Enter pick SYSLINUX, which then loads through `INT 13h` and prints through `INT 10h`.
 
 ## What it provides
 

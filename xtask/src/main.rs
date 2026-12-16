@@ -5,6 +5,8 @@
 //! - `clippy`:    lint the selected firmware target.
 //! - `test-qemu [SCENARIO...]`: build, audit, and run QEMU scenarios
 //!   (default: all scenarios supported by the selected architecture).
+//! - `demo-gif`: record `docs/images/boot-menu.gif` from a scripted QEMU
+//!   boot through the boot menu (x86_64; needs ImageMagick).
 //! - `verify fast|qemu|miri|full`: the tiers CI runs. `fast` is fmt, clippy
 //!   (all targets/features) and host unit tests; `qemu` is the abort audit
 //!   plus every QEMU scenario on both architectures; `miri` runs the host
@@ -15,6 +17,7 @@
 //! (default: x86_64).
 
 mod audit;
+mod demo;
 mod elf;
 mod images;
 mod qemu;
@@ -668,6 +671,19 @@ fn main() {
             audit(&root, &elf, arch);
             pack_roms(&root, &elf, arch);
         }
+        "demo-gif" => {
+            assert!(args.next().is_none(), "unexpected arguments for demo-gif");
+            assert!(arch == Arch::X86_64, "demo-gif records the x86_64 build");
+            let elf = build_payload(&root, arch);
+            audit(&root, &elf, arch);
+            let roms = pack_roms(&root, &elf, arch);
+            demo::record(
+                &root,
+                rom(&roms, "text"),
+                &arch.out_dir(&root),
+                &root.join("docs/images/boot-menu.gif"),
+            );
+        }
         "test-qemu" => {
             let selected: Vec<&str> = if args.peek().is_some() {
                 args.collect()
@@ -719,7 +735,7 @@ fn main() {
             println!("==> SUCCESS: verify passed");
         }
         other => panic!(
-            "unknown xtask command: {other} (expected build, audit, clippy, test-qemu or verify)"
+            "unknown xtask command: {other} (expected build, audit, clippy, demo-gif, test-qemu or verify)"
         ),
     }
 }
