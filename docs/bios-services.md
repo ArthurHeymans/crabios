@@ -4,7 +4,7 @@
 | --- | --- |
 | `INT 08h` | PIT tick. Updates the counter at BDA `0x046C`, handles midnight rollover, and chains to `INT 1Ch`. Runs in real mode. |
 | `INT 09h` | Keyboard IRQ. Moves keys from the PS/2 keyboard, USB HID keyboards, and the serial console into the BDA keyboard buffer. |
-| `INT 10h` | 80x25 text console on VGA text memory and on the linear framebuffer, with a CP437 font. Supports `AH=00h` for text modes, `01h` to `03h`, window scrolling at `05h` to `0Ah`, `0Eh`, `0Fh`, `12h BL=10h`, `13h` in all write modes, `1Ah`, and VESA VBE 2.0 at `AX=4F00h` to `4F03h`. Text output also goes to the serial console. |
+| `INT 10h` | 80x25 text console on VGA text memory and on the linear framebuffer, with a CP437 font. On the framebuffer the grid is centred and scaled by the largest whole factor that fits. Supports `AH=00h` for text modes, `01h` to `03h`, window scrolling at `05h` to `0Ah`, `0Eh`, `0Fh`, `12h BL=10h`, `13h` in all write modes, `1Ah`, and VESA VBE 2.0 at `AX=4F00h` to `4F03h`. Text output also goes to the serial console. |
 | `INT 11h` | Equipment list. Runs in real mode. |
 | `INT 12h` | Conventional memory size, 639 KiB. Runs in real mode. |
 | `INT 13h` | Disks from `crabefi-drivers` with 512-byte sectors. The drivers cover NVMe, AHCI and SATA, SDHCI, and USB mass storage. Supports `AH=00h` to `04h`, `08h`, `0Ch`, `0Dh`, `10h`, `11h`, `15h`, and EDD 1.1 at `41h` to `44h`, `47h`, and `48h`. EDD includes 64-bit flat DAP buffers. |
