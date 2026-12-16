@@ -475,17 +475,24 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
     }
 
     if let Some(ppm) = &s.screendump {
-        // Test output must be visible as text on the framebuffer.
-        let lit = qemu::lit_fraction(ppm, 640, 400);
+        // Test output must be visible as text on the framebuffer, inside
+        // the centred grid and nowhere else.
+        let light = qemu::text_grid_light(ppm);
         assert!(
-            lit > 0.01,
+            light.inside > 0.01,
             "framebuffer text console looks empty ({:.2}% lit) in {}",
-            lit * 100.0,
+            light.inside * 100.0,
+            ppm.display()
+        );
+        assert_eq!(
+            light.outside,
+            0,
+            "lit pixels outside the centred text grid in {}",
             ppm.display()
         );
         println!(
             "==> Framebuffer text console: {:.1}% of the text area lit",
-            lit * 100.0
+            light.inside * 100.0
         );
     }
 }

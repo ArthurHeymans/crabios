@@ -152,8 +152,18 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
     log
 }
 
-/// Fraction of non-black pixels in the top-left `w`x`h` area of a P6 PPM.
-pub fn lit_fraction(ppm: &Path, w: usize, h: usize) -> f64 {
+/// Lit (non-black) pixels of a P6 PPM framebuffer dump, inside and outside
+/// the 80x25 text grid.
+pub struct GridLight {
+    /// Fraction of the grid's pixels that are lit.
+    pub inside: f64,
+    /// Lit pixels outside the grid.
+    pub outside: usize,
+}
+
+/// Measure [`GridLight`]. The grid is 640x400 pixels at scale 1, scaled by
+/// the largest integer factor that fits and centred, as crabios draws it.
+pub fn text_grid_light(ppm: &Path) -> GridLight {
     let data = fs::read(ppm).unwrap_or_else(|e| panic!("cannot read {}: {e}", ppm.display()));
     let mut fields = Vec::new();
     let mut pos = 0;
@@ -178,10 +188,25 @@ pub fn lit_fraction(ppm: &Path, w: usize, h: usize) -> f64 {
     let width: usize = fields[1].parse().unwrap();
     let height: usize = fields[2].parse().unwrap();
     let pixels = &data[pos..];
-    let (w, h) = (w.min(width), h.min(height));
-    let lit = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (y * width + x) * 3))
-        .filter(|&i| pixels[i..i + 3] != [0, 0, 0])
-        .count();
-    lit as f64 / (w * h) as f64
+    let scale = (width / 640).min(height / 400).max(1);
+    let (w, h) = ((640 * scale).min(width), (400 * scale).min(height));
+    let (x0, y0) = ((width - w) / 2, (height - h) / 2);
+    let in_grid = |x: usize, y: usize| (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y);
+    let (mut inside, mut outside) = (0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 3;
+            if pixels[i..i + 3] != [0, 0, 0] {
+                if in_grid(x, y) {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+    }
+    GridLight {
+        inside: inside as f64 / (w * h) as f64,
+        outside,
+    }
 }

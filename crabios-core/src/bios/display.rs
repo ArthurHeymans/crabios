@@ -3,8 +3,10 @@
 //!   VGA text buffer at `0xB8000` (written only, never read back, so it is
 //!   harmless on machines without legacy VGA decoding) and, while no VBE
 //!   graphics mode is active, rendered to the linear framebuffer with a CP437
-//!   8x16 font.
+//!   8x16 font, centred and scaled by the largest integer factor that fits.
 //! - VESA VBE 2.0 mode `0x118` exposing the platform linear framebuffer.
+
+use core::num::NonZeroU32;
 
 use crabefi_drivers::arch::x86::io;
 use crabefi_ui::FramebufferConfig;
@@ -232,8 +234,41 @@ impl DisplayMode {
     }
 }
 
+/// Where the 80x25 text grid sits on the linear framebuffer: centred, each
+/// font pixel drawn as a `scale` x `scale` block.
+#[derive(Clone, Copy)]
+struct TextFb {
+    fb: FramebufferConfig,
+    x0: u32,
+    y0: u32,
+    scale: NonZeroU32,
+}
+
+impl TextFb {
+    fn new(fb: FramebufferConfig) -> Self {
+        let (grid_w, grid_h) = (COLS as u32 * CELL_W, ROWS as u32 * CELL_H);
+        let scale =
+            NonZeroU32::new((fb.width / grid_w).min(fb.height / grid_h)).unwrap_or(NonZeroU32::MIN);
+        Self {
+            fb,
+            x0: fb.width.saturating_sub(grid_w * scale.get()) / 2,
+            y0: fb.height.saturating_sub(grid_h * scale.get()) / 2,
+            scale,
+        }
+    }
+
+    /// Top-left framebuffer pixel of text cell `(row, col)`.
+    fn cell_origin(&self, row: usize, col: usize) -> (u32, u32) {
+        let s = self.scale.get();
+        (
+            self.x0 + col as u32 * CELL_W * s,
+            self.y0 + row as u32 * CELL_H * s,
+        )
+    }
+}
+
 struct DisplayState {
-    fb: Option<FramebufferConfig>,
+    fb: Option<TextFb>,
     screen: TextScreen,
     col: usize,
     row: usize,
@@ -252,7 +287,7 @@ static DISPLAY: Mutex<DisplayState> = Mutex::new(DisplayState {
 
 impl DisplayState {
     /// Text is rendered to the framebuffer unless a VBE graphics mode owns it.
-    fn fb_text(&self) -> Option<FramebufferConfig> {
+    fn fb_text(&self) -> Option<TextFb> {
         self.fb
             .filter(|_| matches!(self.mode, DisplayMode::Text(_)))
     }
@@ -329,7 +364,7 @@ impl DisplayState {
             write_vga_cell(i, cell);
         }
         if let Some(fb) = self.fb_text() {
-            clear_fb(&fb);
+            clear_fb(&fb.fb);
             for (i, &cell) in self.screen.cells.iter().enumerate() {
                 draw_fb_cell(&fb, i / COLS, i % COLS, cell);
             }
@@ -381,9 +416,11 @@ fn framebuffer_fits_in(f: &FramebufferConfig, max_addr: u64) -> bool {
 /// Initialize the display (blank 80x25 text screen) and BDA video fields.
 pub fn init(fb: Option<FramebufferConfig>) {
     let mut st = DISPLAY.lock();
-    st.fb = fb.filter(|f| {
-        matches!(f.bits_per_pixel, 16 | 24 | 32) && framebuffer_fits_in(f, usize::MAX as u64)
-    });
+    st.fb = fb
+        .filter(|f| {
+            matches!(f.bits_per_pixel, 16 | 24 | 32) && framebuffer_fits_in(f, usize::MAX as u64)
+        })
+        .map(TextFb::new);
     st.screen = TextScreen::new();
     st.col = 0;
     st.row = 0;
@@ -392,19 +429,20 @@ pub fn init(fb: Option<FramebufferConfig>) {
     st.redraw_all();
     st.sync_bda();
     match st.fb {
-        Some(fb) => log::info!(
-            "Display: {}x{} {} bpp framebuffer @ {:#x} + VGA text 0xB8000",
+        Some(TextFb { fb, scale, .. }) => log::info!(
+            "Display: {}x{} {} bpp framebuffer @ {:#x} (text x{}) + VGA text 0xB8000",
             fb.width,
             fb.height,
             fb.bits_per_pixel,
-            fb.physical_address
+            fb.physical_address,
+            scale
         ),
         None => log::info!("Display: VGA text 0xB8000 (no linear framebuffer)"),
     }
 }
 
 pub fn framebuffer() -> Option<FramebufferConfig> {
-    DISPLAY.lock().fb
+    DISPLAY.lock().fb.map(|t| t.fb)
 }
 
 pub fn cursor_pos() -> (u8, u8) {
@@ -465,7 +503,7 @@ pub fn set_vbe_mode(mode: u16) -> bool {
     let keep_memory = mode & 0x8000 != 0;
     let mut st = DISPLAY.lock();
     if num == VBE_LFB_MODE
-        && let Some(fb) = st.fb
+        && let Some(TextFb { fb, .. }) = st.fb
     {
         st.mode = DisplayMode::VbeLfb {
             video_mode: st.mode.video_mode(),
@@ -507,7 +545,7 @@ pub fn build_vbe_mode_info(mode: u16) -> Option<VbeModeInfoBlock> {
     if (mode & 0x01FF) != VBE_LFB_MODE {
         return None;
     }
-    let fb = DISPLAY.lock().fb?;
+    let fb = DISPLAY.lock().fb?.fb;
     if fb.physical_address > u32::MAX as u64 {
         return None;
     }
@@ -613,23 +651,31 @@ fn clear_fb(fb: &FramebufferConfig) {
 
 /// Move the framebuffer pixels of the `moved` surviving text rows of `win`
 /// by `lines` rows.
-fn fb_move_rows(fb: &FramebufferConfig, win: Window, lines: usize, moved: usize, dir: ScrollDir) {
+fn fb_move_rows(t: &TextFb, win: Window, lines: usize, moved: usize, dir: ScrollDir) {
     if moved == 0 {
         return;
     }
+    let fb = &t.fb;
     let bpp = (fb.bits_per_pixel / 8) as usize;
-    let x0 = win.left as u32 * CELL_W;
-    let width_px = ((win.right - win.left + 1) as u32 * CELL_W).min(fb.width.saturating_sub(x0));
+    let (x0, top_y) = t.cell_origin(win.top, win.left);
+    let (_, end_y) = t.cell_origin(win.bottom + 1, win.left);
+    let s = t.scale.get();
+    let width_px =
+        ((win.right - win.left + 1) as u32 * CELL_W * s).min(fb.width.saturating_sub(x0));
     let bytes = width_px as usize * bpp;
-    let shift_px = lines as u32 * CELL_H;
-    let rows_px = moved as u32 * CELL_H;
+    if bytes == 0 {
+        // The window starts right of a framebuffer narrower than the grid.
+        return;
+    }
+    let shift_px = lines as u32 * CELL_H * s;
+    let rows_px = moved as u32 * CELL_H * s;
     for i in 0..rows_px {
         // Process rows in the direction that never overwrites unread data.
         let (dst_y, src_y) = if dir == ScrollDir::Up {
-            let dst = win.top as u32 * CELL_H + i;
+            let dst = top_y + i;
             (dst, dst + shift_px)
         } else {
-            let dst = (win.bottom as u32 + 1) * CELL_H - 1 - i;
+            let dst = end_y - 1 - i;
             (dst, dst - shift_px)
         };
         if dst_y >= fb.height || src_y >= fb.height {
@@ -668,8 +714,10 @@ fn put_pixel(fb: &FramebufferConfig, x: u32, y: u32, pixel: u32) {
     }
 }
 
-/// Render one 8x16 text cell (8x8 CP437 glyph, doubled vertically).
-fn draw_fb_cell(fb: &FramebufferConfig, row: usize, col: usize, cell: u16) {
+/// Render one 8x16 text cell (8x8 CP437 glyph, doubled vertically) at the
+/// grid's scale.
+fn draw_fb_cell(t: &TextFb, row: usize, col: usize, cell: u16) {
+    let fb = &t.fb;
     let ch = cell as u8;
     let attr = (cell >> 8) as u8;
     let color = |i: u8| VGA_PALETTE.get(i as usize).copied().unwrap_or_default();
@@ -678,13 +726,18 @@ fn draw_fb_cell(fb: &FramebufferConfig, row: usize, col: usize, cell: u16) {
     let fg = fb.encode_pixel(fg.0, fg.1, fg.2);
     let bg = fb.encode_pixel(bg.0, bg.1, bg.2);
     let glyph = CP437_8X8.get(ch as usize).copied().unwrap_or_default();
-    let x0 = col as u32 * CELL_W;
-    let y0 = row as u32 * CELL_H;
-    for (gy, &bits) in glyph.iter().enumerate() {
-        for gx in 0..CELL_W {
-            let color = if bits & (0x80 >> gx) != 0 { fg } else { bg };
-            put_pixel(fb, x0 + gx, y0 + gy as u32 * 2, color);
-            put_pixel(fb, x0 + gx, y0 + gy as u32 * 2 + 1, color);
+    let (x0, y0) = t.cell_origin(row, col);
+    let s = t.scale;
+    for y in 0..CELL_H * s.get() {
+        // Each 8x8 glyph row covers two 8x16 cell rows.
+        let bits = glyph.get((y / s / 2) as usize).copied().unwrap_or(0);
+        for x in 0..CELL_W * s.get() {
+            let color = if bits & (0x80u8 >> ((x / s) & 7)) != 0 {
+                fg
+            } else {
+                bg
+            };
+            put_pixel(fb, x0 + x, y0 + y, color);
         }
     }
 }
@@ -763,6 +816,31 @@ mod tests {
     fn window_clamps_to_screen() {
         assert_eq!(Window::clamp(0, 0, 200, 200), Some(Window::FULL));
         assert_eq!(Window::clamp(5, 0, 4, 79), None);
+    }
+
+    #[test]
+    fn text_grid_is_centred_at_the_largest_integer_scale() {
+        let fb = |width, height| FramebufferConfig {
+            physical_address: 0x8000_0000,
+            width,
+            height,
+            stride: width,
+            bits_per_pixel: 32,
+            red_mask_pos: 16,
+            red_mask_size: 8,
+            green_mask_pos: 8,
+            green_mask_size: 8,
+            blue_mask_pos: 0,
+            blue_mask_size: 8,
+        };
+        let grid = |w, h| {
+            let t = TextFb::new(fb(w, h));
+            (t.scale.get(), t.x0, t.y0)
+        };
+        assert_eq!(grid(1920, 1080), (2, 320, 140));
+        assert_eq!(grid(1024, 768), (1, 192, 184));
+        // Smaller than the grid: unscaled at the origin, clipped as before.
+        assert_eq!(grid(320, 200), (1, 0, 0));
     }
 
     #[test]
