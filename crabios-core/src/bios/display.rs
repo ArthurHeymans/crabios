@@ -197,7 +197,7 @@ impl Default for TextScreen {
     }
 }
 
-const fn blank(attr: u8) -> u16 {
+pub const fn blank(attr: u8) -> u16 {
     ((attr as u16) << 8) | b' ' as u16
 }
 
@@ -626,6 +626,29 @@ pub fn write_string(row: u8, col: u8, chars: impl Iterator<Item = (u8, u8)>, upd
         (st.row, st.col) = saved;
     }
     st.sync_cursor();
+}
+
+/// Cursor start-line bit that turns the hardware cursor off.
+const CURSOR_OFF: u16 = 0x2000;
+
+/// Show `frame` as the whole text screen with the cursor hidden, redrawing
+/// only the cells that change.
+pub fn present(frame: &TextScreen) {
+    let mut st = DISPLAY.lock();
+    for (i, &cell) in frame.cells.iter().enumerate() {
+        if st.screen.cells.get(i) != Some(&cell) {
+            st.put(i / COLS, i % COLS, cell);
+        }
+    }
+    drop(st);
+    set_cursor_shape(CURSOR_OFF);
+}
+
+/// A blank 80x25 text screen with the default cursor, as after `INT 10h`
+/// mode 3.
+pub fn reset() {
+    set_video_mode(TEXT_MODE);
+    set_cursor_shape(DEFAULT_CURSOR_SHAPE);
 }
 
 /// `INT 10h AH=06h/07h`: scroll `win` up or down by `lines` (0 = clear).

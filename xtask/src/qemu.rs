@@ -26,11 +26,19 @@ pub struct Scenario {
     /// Serial output that must all appear.
     pub expect: Vec<String>,
     pub timeout: Duration,
+    /// Serial output that must not appear.
+    pub reject: Vec<String>,
     /// Keys to press, one step after another, each once some serial output
     /// appears.
     pub keys: &'static [Keys],
-    /// Save a screenshot here once `done` appears.
-    pub screendump: Option<PathBuf>,
+    /// Save a screenshot once some serial output appears.
+    pub screendump: Option<Screendump>,
+}
+
+/// A screenshot saved to `path` once `after` appears on serial.
+pub struct Screendump {
+    pub after: &'static str,
+    pub path: PathBuf,
 }
 
 /// QEMU `sendkey` names pressed, in order, once `after` appears on serial.
@@ -72,7 +80,7 @@ pub fn usb(path: &Path, controller: &str) -> Vec<String> {
 /// Run `s`, returning its serial log. Panics with the log on failure.
 pub fn run(s: &Scenario, out_dir: &Path) -> String {
     let log_path = out_dir.join(format!("{}.serial.log", s.name));
-    for path in std::iter::once(&log_path).chain(s.screendump.iter()) {
+    for path in std::iter::once(&log_path).chain(s.screendump.iter().map(|d| &d.path)) {
         if let Err(e) = fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -97,8 +105,16 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
     let start = Instant::now();
     let read_log = || fs::read_to_string(&log_path).unwrap_or_default();
     let mut keys = s.keys.iter().peekable();
+    let mut dump = s.screendump.as_ref();
     let outcome = loop {
         let log = read_log();
+        // HMP runs commands in order: a dump sent before a key shows the
+        // screen before that key.
+        if let Some(d) = dump.filter(|d| log.contains(d.after)) {
+            let stdin = child.stdin.as_mut().expect("piped QEMU monitor");
+            writeln!(stdin, "screendump \"{}\"", d.path.display()).expect("write to QEMU monitor");
+            dump = None;
+        }
         if let Some(k) = keys.next_if(|k| log.contains(k.after)) {
             let stdin = child.stdin.as_mut().expect("piped QEMU monitor");
             for key in k.send {
@@ -126,14 +142,7 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
 
     // HMP executes commands in order. Waiting for quit also waits for the dump.
     let stdin = child.stdin.as_mut().expect("piped QEMU monitor");
-    let monitor = (|| {
-        if outcome.is_ok()
-            && let Some(path) = &s.screendump
-        {
-            writeln!(stdin, "screendump \"{}\"", path.display())?;
-        }
-        writeln!(stdin, "quit")
-    })();
+    let monitor = writeln!(stdin, "quit");
     if monitor.is_err() {
         let _ = child.kill();
     }
@@ -141,8 +150,8 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
     if outcome.is_ok() {
         monitor.expect("write to QEMU monitor");
         assert!(status.success(), "QEMU exited with {status}");
-        if let Some(path) = &s.screendump {
-            assert!(path.is_file(), "missing fresh dump {}", path.display());
+        if let Some(d) = &s.screendump {
+            assert!(d.path.is_file(), "missing fresh dump {}", d.path.display());
         }
     }
     let log = read_log();
@@ -152,12 +161,18 @@ pub fn run(s: &Scenario, out_dir: &Path) -> String {
         .iter()
         .filter(|m| !log.contains(m.as_str()))
         .collect();
-    if outcome.is_err() || !missing.is_empty() {
+    let rejected: Vec<&String> = s
+        .reject
+        .iter()
+        .filter(|m| log.contains(m.as_str()))
+        .collect();
+    if outcome.is_err() || !missing.is_empty() || !rejected.is_empty() {
         panic!(
-            "QEMU scenario `{}` failed: {}\nmissing markers: {:?}\n--- serial log ({}) ---\n{}",
+            "QEMU scenario `{}` failed: {}\nmissing markers: {:?}\nrejected markers: {:?}\n--- serial log ({}) ---\n{}",
             s.name,
             outcome.err().unwrap_or_else(|| "ok".into()),
             missing,
+            rejected,
             log_path.display(),
             log
         );

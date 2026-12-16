@@ -38,6 +38,7 @@ pub(crate) mod platform;
 pub(crate) mod shim16;
 
 pub use bios::e820::{E820Error, MAX_PLATFORM_REGIONS};
+pub use boot::BootMenu;
 pub use cpu::halt_forever;
 pub use init::{
     BootPlan, Config, ConfigError, ConsoleError, ConsoleReady, InstallError, Installed,

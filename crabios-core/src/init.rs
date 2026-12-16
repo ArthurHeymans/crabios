@@ -217,6 +217,8 @@ pub struct Config<'a> {
     pub legacy_region: Option<&'a dyn LegacyRegion>,
     /// Reset handler used when no bootable device is found.
     pub reset: &'static dyn ResetHandler,
+    /// Whether [`Installed::boot`] shows a boot menu.
+    pub boot_menu: crate::boot::BootMenu,
     /// ACPI RSDP physical address. Single source for both TSC calibration
     /// (with [`TimeSource::CalibrateTsc`]) and the legacy F-segment copy.
     pub acpi_rsdp: Option<u64>,
@@ -329,6 +331,7 @@ pub struct BootPlan<'a> {
 #[must_use = "crabios services are installed; call .boot()"]
 pub struct Installed {
     search: crate::boot::Search,
+    menu: crate::boot::BootMenu,
     _private: Private,
     _thread_affinity: core::marker::PhantomData<alloc::rc::Rc<()>>,
 }
@@ -486,6 +489,7 @@ impl<'a> BootPlan<'a> {
 
         Ok(Installed {
             search,
+            menu: self.cfg.boot_menu,
             _private: Private(()),
             _thread_affinity: core::marker::PhantomData,
         })
@@ -502,12 +506,13 @@ fn install_legacy((hdr, fseg_data): (shim16::ShimHeader, shim16::FsegData)) {
 
 impl Installed {
     /// Find the boot entries (direct Linux entries with `native-boot`,
-    /// then BIOS drives with boot code) and boot the first that starts.
-    /// Never returns: if nothing boots, the reset handler (required by
-    /// [`Config`]) takes over.
+    /// then BIOS drives with boot code) and boot one: the choice from the
+    /// boot menu, or else the first entry that starts (see
+    /// [`BootMenu`](crate::BootMenu)). Never returns: if nothing boots, the
+    /// reset handler (required by [`Config`]) takes over.
     pub fn boot(self) -> ! {
         let entries = crate::boot::discover(self.search);
-        crate::boot::boot_in_order(&entries, 0)
+        crate::boot::run(&entries, self.menu)
     }
 }
 
@@ -543,6 +548,7 @@ mod tests {
             block_devices: &mut [],
             legacy_region: None,
             reset: &NO_RESET,
+            boot_menu: crate::BootMenu::Off,
             acpi_rsdp: None,
             smbios_entry: None,
             #[cfg(target_arch = "x86_64")]

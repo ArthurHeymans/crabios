@@ -10,9 +10,13 @@ mod entry32;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
+use core::num::NonZeroU8;
 use crabefi_drivers::arch::x86::io;
 use crabefi_drivers::drivers::serial;
-use crabios_core::{Config, Console, PhysRange, Platform, ResetHandler, SerialConfig, TimeSource};
+
+use crabios_core::{
+    BootMenu, Config, Console, PhysRange, Platform, ResetHandler, SerialConfig, TimeSource,
+};
 use crabios_coreboot::tables;
 
 unsafe extern "C" {
@@ -77,6 +81,9 @@ impl ResetHandler for ChipsetReset {
 
 static RESET: ChipsetReset = ChipsetReset;
 
+/// Seconds the boot menu waits before booting the highlighted entry.
+const BOOT_MENU_SECONDS: NonZeroU8 = NonZeroU8::new(3).unwrap();
+
 /// COM1, used when coreboot does not describe its console UART.
 const DEFAULT_SERIAL: SerialConfig = SerialConfig {
     mmio: false,
@@ -135,6 +142,9 @@ pub extern "C" fn rust_main(coreboot_table_hint: usize) -> ! {
         block_devices: &mut [],
         legacy_region: None,
         reset: &RESET,
+        boot_menu: BootMenu::Countdown {
+            seconds: BOOT_MENU_SECONDS,
+        },
         acpi_rsdp: cb.acpi_rsdp,
         smbios_entry: cb.smbios_entry,
         #[cfg(target_arch = "x86_64")]

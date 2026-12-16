@@ -23,4 +23,10 @@ After the services are installed, `Installed::boot` collects the boot entries. E
 
 On x86-64 the default `native-boot` feature adds direct Linux entries ahead of the MBR entries. crabios looks for kernels on GPT and MBR partitions. It reads FAT, and ext4 with the `ext4` feature. It takes entries from BLS and from `grub.cfg`, and keeps an entry only if its kernel and every initrd exist. It boots a chosen kernel directly with `crabefi-boot`. The i686 build has MBR entries only.
 
-crabios boots the first entry that starts. If an entry fails to load, it tries the next.
+## Boot menu
+
+`Config::boot_menu` decides how an entry is chosen. With `BootMenu::Off`, crabios boots the first entry that starts and tries the next if one fails to load. With `BootMenu::Countdown`, crabios shows a menu when there is more than one entry. A single entry boots at once. The coreboot payload uses a 3 second countdown.
+
+The menu lists each entry with its title, its source (`BLS`, `GRUB`, or `MBR`), and its disk. When the countdown runs out, crabios boots the highlighted entry, then the others in order, as without a menu, and resets if none starts. Up, Down, Home, End, Enter, and `1` to `9` stop the countdown. Other keys do not, so stray bytes from a serial console cannot stop an unattended boot. Enter boots the highlighted entry, and `1` to `9` boot that entry. If the entry the user chose fails to load, the menu comes back with the error and counts down again on the next entry. Keys pressed before the menu appears, and keys still pending when it closes, are discarded.
+
+crabios draws the menu itself on the text screen, so it shows on VGA text memory and on the linear framebuffer. It also draws the menu on the serial console as a full-screen ANSI terminal with line wrap off, sending only the cells that change, and reads keys from the PS/2 keyboard, USB HID keyboards, and the serial console. While the menu is up, crabios turns logging off so log lines cannot scroll the serial terminal.
