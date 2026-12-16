@@ -1,15 +1,36 @@
 //! Boot entries: everything crabios can boot, found once the BIOS services
-//! are installed, and booting them.
+//! are installed, and the menu that boots one of them.
+
+mod cp437;
+mod menu;
+mod terminal;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU8;
 
+use crabefi_drivers::drivers::serial;
 use crabefi_drivers::drivers::storage::{self, StorageDevice};
+use crabefi_drivers::time::Timeout;
 
-use crate::bios::{int13, int19};
+use crate::bios::{display, int13, int19, kbd};
 #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
 use crate::linux_boot::{self, LinuxBootFailure, LinuxEntry};
+use menu::{Key, Menu, Step};
+use terminal::Terminal;
+
+/// Whether [`Installed::boot`](crate::Installed::boot) lets the user choose
+/// what to boot.
+#[derive(Clone, Copy, Debug)]
+pub enum BootMenu {
+    /// Boot the entries in order without showing a menu.
+    Off,
+    /// With more than one entry, show a menu on the screen and the serial
+    /// console, and boot the highlighted entry after `seconds` without
+    /// input. A single entry boots at once.
+    Countdown { seconds: NonZeroU8 },
+}
 
 /// One bootable thing, with the text a menu shows for it.
 pub struct BootEntry {
@@ -61,7 +82,7 @@ pub enum Search {
     LinuxOnly { acpi_rsdp: Option<u64> },
 }
 
-/// Most entries kept.
+/// Most entries kept; the menu shows 15 at a time.
 const MAX_ENTRIES: usize = 64;
 
 fn device_label(devices: &[StorageDevice], drive: u8) -> String {
@@ -129,6 +150,125 @@ impl BootEntry {
             Target::Mbr(drive) => BootFailure::Mbr(int19::boot_drive(*drive)),
             #[cfg(all(feature = "native-boot", target_arch = "x86_64"))]
             Target::Linux(entry) => BootFailure::Linux(entry.boot()),
+        }
+    }
+}
+
+impl menu::Item for BootEntry {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+/// Throw away pending keys, including ones still arriving within
+/// `settle_ms` (the LF after a serial terminal's CR).
+fn discard_keys(settle_ms: u64) {
+    let settle = Timeout::from_ms(settle_ms);
+    let mut seg = kbd::PhysSeg40;
+    loop {
+        kbd::poll_devices();
+        while kbd::pop(&mut seg).is_some() {}
+        if settle.is_expired() {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// The text screen and the serial console, owned by the menu while this
+/// lives. Logging is off meanwhile: a log line on the serial console would
+/// scroll the terminal under the menu. Dropping it blanks both screens for
+/// what boots next, discards keys meant for the menu, and restores logging.
+struct Console {
+    terminal: Terminal,
+    log_level: log::LevelFilter,
+}
+
+impl Console {
+    fn enter() -> Self {
+        let log_level = log::max_level();
+        log::set_max_level(log::LevelFilter::Off);
+        Self {
+            terminal: Terminal::enter(&mut serial::write_byte),
+            log_level,
+        }
+    }
+
+    fn draw(&mut self, frame: &display::TextScreen) {
+        display::present(frame);
+        self.terminal.draw(frame, &mut serial::write_byte);
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        display::reset();
+        self.terminal.leave(&mut serial::write_byte);
+        discard_keys(20);
+        log::set_max_level(self.log_level);
+    }
+}
+
+/// What the menu decided.
+enum Choice<'a> {
+    /// The user chose this entry.
+    Entry(&'a BootEntry),
+    /// The countdown ran out: boot from this index on.
+    From(usize),
+}
+
+/// Show `menu` until it decides.
+fn choose<'a>(menu: &mut Menu<'a, BootEntry>) -> Choice<'a> {
+    let mut console = Console::enter();
+    console.draw(&menu.render());
+    // Count from when the menu is visible: a slow serial console can take
+    // seconds to draw the first frame.
+    let mut second = Timeout::from_ms(1000);
+    let mut seg = kbd::PhysSeg40;
+    loop {
+        kbd::poll_devices();
+        let step = if let Some(key) = kbd::pop(&mut seg) {
+            menu.key(Key::from_bios(key))
+        } else if second.is_expired() {
+            second = Timeout::from_ms(1000);
+            menu.tick()
+        } else {
+            core::hint::spin_loop();
+            continue;
+        };
+        match step {
+            Step::Wait => {}
+            Step::Redraw => console.draw(&menu.render()),
+            Step::Boot(entry) => return Choice::Entry(entry),
+            Step::Autoboot(start) => return Choice::From(start),
+        }
+    }
+}
+
+/// Boot one of `entries` as `policy` says; reset (or halt) if none boots.
+pub fn run(entries: &[BootEntry], policy: BootMenu) -> ! {
+    let BootMenu::Countdown { seconds } = policy else {
+        boot_in_order(entries, 0)
+    };
+    let Some(mut menu) = Menu::new(entries, seconds) else {
+        boot_in_order(entries, 0)
+    };
+
+    // Keys pressed during POST are not menu input.
+    discard_keys(0);
+
+    loop {
+        match choose(&mut menu) {
+            Choice::Entry(entry) => {
+                let failure = entry.boot();
+                log::warn!("{} did not boot: {}", entry.title, failure);
+                menu.failed(format!("{failure}"));
+            }
+            Choice::From(start) => boot_in_order(entries, start),
         }
     }
 }

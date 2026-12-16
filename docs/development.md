@@ -24,7 +24,7 @@ Other useful commands:
 # Build, audit, and run all QEMU scenarios.
 cargo xtask test-qemu
 
-# Run two scenarios only. The choices are bios, lfb, syslinux, and native.
+# Run two scenarios only. The choices are bios, lfb, syslinux, native, menu, and menu-fallback.
 cargo xtask test-qemu bios native
 
 # Build the x86-64 coreboot ROMs in target/qemu/.
@@ -43,7 +43,9 @@ cargo xtask clippy --arch i686
 | `bios` | A real-mode test program from NVMe, with AHCI and USB disks attached | Every service in [BIOS services](bios-services.md), full and wrapped stacks, timer ticks, a PS/2 key pressed with QEMU `sendkey` that must raise `INT 09h` and reach `INT 16h`, nested BIOS calls during a blocking `INT 16h`, A20, ACPI and SMBIOS tables, 400 reads per disk, and USB writes |
 | `lfb` | The same test program, with the coreboot linear framebuffer | VBE calls and text on the framebuffer, checked with a screenshot |
 | `syslinux` | SYSLINUX from a FAT disk | SYSLINUX reaches its prompt and its timeout expires. Then a label typed on the PS/2 keyboard with QEMU `sendkey` reaches SYSLINUX through `INT 16h`. |
-| `native` | A GPT disk with a FAT partition, a BLS entry, and a small bzImage. x86-64 only. | Direct Linux boot. The kernel receives the RSDP and the E820 map. |
+| `native` | A GPT disk with a FAT partition, a BLS entry, and a small bzImage. x86-64 only. | Direct Linux boot. The kernel receives the RSDP and the E820 map. The GPT protective MBR has no boot code, so the Linux entry is the only one and no menu appears. |
+| `menu` | x86-64: a disk with a broken and a working BLS entry on NVMe, and a SYSLINUX disk on SATA. i686: two SYSLINUX disks. | The boot menu lists the entries and counts down, on the coreboot linear framebuffer, checked with a screenshot before the first key. On x86-64 the user picks the broken entry with `1` on the PS/2 keyboard, gets the menu back with the error, then picks SYSLINUX with End and Enter. On i686 the countdown boots the first disk. |
+| `menu-fallback` | The x86-64 disk with a broken and a working BLS entry | Nobody presses a key. The countdown boots the broken entry, falls through, and boots the working kernel. |
 | `highmem` | The BIOS test program with 5 GiB of RAM. i686 only. | E820 reports RAM above 4 GiB. `INT 13h` rejects a flat transfer above 4 GiB or across that boundary. |
 
 [`firmware/README.md`](../firmware/README.md) describes the base coreboot ROMs and how to rebuild them.

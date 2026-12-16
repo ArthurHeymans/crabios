@@ -23,11 +23,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use qemu::{Keys, Scenario};
+use qemu::{Keys, Scenario, Screendump};
 
-const LEGACY_SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "highmem"];
+const LEGACY_SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "highmem", "menu"];
 const I686_CPU: &str = "pentium3,-mmx,-sse";
-const SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "native"];
+const SCENARIOS: &[&str] = &["bios", "lfb", "syslinux", "native", "menu", "menu-fallback"];
+/// First line of the boot menu.
+const MENU_HEADING: &str = "Select a boot entry";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arch {
@@ -364,6 +366,42 @@ fn bios_disks(root: &Path, out_dir: &Path, tag: &str, usb_controller: &str) -> V
     .concat()
 }
 
+/// A GPT disk `<name>.img` whose FAT system partition holds a BLS entry
+/// for the fake bzImage (`fake_kernel.S`), plus `extra` files.
+fn bls_disk(root: &Path, out_dir: &Path, name: &str, extra: &[(&str, &[u8])]) -> PathBuf {
+    let kernel = images::fake_bzimage(root, out_dir);
+    let fat = out_dir.join(format!("{name}-esp.fat"));
+    let entry = b"title crabios native boot test\nsort-key 2\nlinux /vmlinuz-test\n\
+                  options console=ttyS0\n";
+    let mut files = vec![
+        ("loader/entries/crabios.conf", &entry[..]),
+        ("vmlinuz-test", &kernel),
+    ];
+    files.extend_from_slice(extra);
+    images::fat_image(&fat, 32 * 1024, &files, out_dir);
+    let disk = out_dir.join(format!("{name}.img"));
+    images::gpt_disk(&disk, 80 * 2048, &fat);
+    disk
+}
+
+fn native_disk(root: &Path, out_dir: &Path) -> PathBuf {
+    bls_disk(root, out_dir, "native", &[])
+}
+
+/// [`native_disk`] with a `broken kernel` entry sorted first. Its kernel is
+/// an ELF object where a bzImage belongs, so loading it fails.
+fn broken_first_disk(root: &Path, out_dir: &Path) -> PathBuf {
+    images::fake_bzimage(root, out_dir);
+    let elf = std::fs::read(out_dir.join("fake_kernel.o")).unwrap();
+    let entry = b"title broken kernel\nsort-key 1\nlinux /vmlinux-elf\n";
+    bls_disk(
+        root,
+        out_dir,
+        "broken-first",
+        &[("loader/entries/broken.conf", entry), ("vmlinux-elf", &elf)],
+    )
+}
+
 fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
     let out_dir = arch.out_dir(root);
     let mut s = match name {
@@ -375,6 +413,7 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
             done: "[T] ALL TESTS PASSED",
             expect: bios_markers(false),
             timeout: Duration::from_secs(120),
+            reject: vec![],
             keys: BIOS_TEST_KEYS,
             screendump: None,
         },
@@ -387,8 +426,12 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
             done: "[T] ALL TESTS PASSED",
             expect: bios_markers(true),
             timeout: Duration::from_secs(120),
+            reject: vec![],
             keys: BIOS_TEST_KEYS,
-            screendump: Some(out_dir.join("lfb.ppm")),
+            screendump: Some(Screendump {
+                after: "[T] ALL TESTS PASSED",
+                path: out_dir.join("lfb.ppm"),
+            }),
         },
         // A real bootloader: SYSLINUX from a FAT superfloppy. It only tries
         // the (missing) default kernel once `TIMEOUT 10` expires, which needs
@@ -415,6 +458,7 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
                     "Loading /does-not-exist... failed".into(),
                 ],
                 timeout: Duration::from_secs(60),
+                reject: vec![],
                 keys: &[Keys {
                     after: "Loading /does-not-exist... failed",
                     send: &["t", "y", "p", "e", "d", "ret"],
@@ -423,22 +467,10 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
             }
         }
         // Direct Linux boot (crabefi-boot) of a BLS entry on a GPT/FAT disk.
+        // The protective MBR has no boot code, so this is the only entry
+        // and no menu is shown.
         "native" => {
-            let kernel = images::fake_bzimage(root, &out_dir);
-            let fat = out_dir.join("native-esp.fat");
-            let entry =
-                b"title crabios native boot test\nlinux /vmlinuz-test\noptions console=ttyS0\n";
-            images::fat_image(
-                &fat,
-                32 * 1024,
-                &[
-                    ("loader/entries/crabios.conf", entry),
-                    ("vmlinuz-test", &kernel),
-                ],
-                &out_dir,
-            );
-            let disk = out_dir.join("native.img");
-            images::gpt_disk(&disk, 80 * 2048, &fat);
+            let disk = native_disk(root, &out_dir);
             Scenario {
                 name: "native",
                 rom: rom(roms, "text").into(),
@@ -451,10 +483,99 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
                     "[K] E820 OK".into(),
                 ],
                 timeout: Duration::from_secs(60),
+                reject: vec![MENU_HEADING.into()],
                 keys: &[],
                 screendump: None,
             }
         }
+        // The boot menu, drawn on the linear framebuffer and checked with a
+        // screenshot before the first key. x86-64: a broken and a working
+        // direct Linux entry
+        // and SYSLINUX; the user picks the broken entry, gets the menu back
+        // with the error, and picks SYSLINUX. i686: two SYSLINUX disks; the
+        // countdown boots the first.
+        "menu" => {
+            let syslinux = |name: &str, marker: &str| {
+                let disk = out_dir.join(format!("menu-{name}.img"));
+                images::syslinux_disk(
+                    &disk,
+                    &format!("SAY {marker}\nPROMPT 1\nTIMEOUT 0\n"),
+                    &out_dir,
+                );
+                disk
+            };
+            let (args, keys, done, mut expect, reject) = match arch {
+                Arch::X86_64 => (
+                    [
+                        qemu::nvme(&broken_first_disk(root, &out_dir)),
+                        qemu::ahci(&syslinux("sata", "CRABIOS_MENU_SYSLINUX")),
+                    ]
+                    .concat(),
+                    &[
+                        Keys {
+                            after: MENU_HEADING,
+                            send: &["1"],
+                        },
+                        Keys {
+                            after: "broken kernel did not boot",
+                            send: &["end", "ret"],
+                        },
+                    ][..],
+                    "CRABIOS_MENU_SYSLINUX",
+                    vec![
+                        "crabios native boot test".to_string(),
+                        "BLS · NVMe ns1".into(),
+                        "Booting broken kernel in 3 s.".into(),
+                        "broken kernel did not boot".into(),
+                        "Booting SYSLINUX (MBR · SATA port 0)".into(),
+                    ],
+                    vec!["[K] CRABIOS_NATIVE_BOOT_OK".to_string()],
+                ),
+                Arch::I686 => (
+                    [
+                        qemu::nvme(&syslinux("first", "CRABIOS_MENU_FIRST")),
+                        qemu::ahci(&syslinux("second", "CRABIOS_MENU_SECOND")),
+                    ]
+                    .concat(),
+                    &[][..],
+                    "CRABIOS_MENU_FIRST",
+                    vec!["Booting SYSLINUX in 3 s.".to_string()],
+                    vec!["CRABIOS_MENU_SECOND".to_string()],
+                ),
+            };
+            expect.push(MENU_HEADING.into());
+            Scenario {
+                name: "menu",
+                rom: rom(roms, "lfb").into(),
+                args,
+                done,
+                expect,
+                timeout: Duration::from_secs(60),
+                reject,
+                keys,
+                screendump: Some(Screendump {
+                    after: MENU_HEADING,
+                    path: out_dir.join("menu.ppm"),
+                }),
+            }
+        }
+        // Nobody at the keyboard: the countdown tries the broken entry,
+        // falls through, and boots the working kernel.
+        "menu-fallback" => Scenario {
+            name: "menu-fallback",
+            rom: rom(roms, "text").into(),
+            args: qemu::nvme(&broken_first_disk(root, &out_dir)),
+            done: "[K] DONE",
+            expect: vec![
+                MENU_HEADING.into(),
+                "broken kernel did not boot".into(),
+                "[K] CRABIOS_NATIVE_BOOT_OK".into(),
+            ],
+            timeout: Duration::from_secs(60),
+            reject: vec![],
+            keys: &[],
+            screendump: None,
+        },
         other => panic!("unknown scenario {other:?} (expected one of {SCENARIOS:?})"),
     };
     if arch == Arch::I686 {
@@ -490,7 +611,7 @@ fn scenario(root: &Path, roms: &[(&str, PathBuf)], name: &str, arch: Arch) {
         assert!(end <= 1u64 << 32, "i686 BIOS pool above 4 GiB: {pool}");
     }
 
-    if let Some(ppm) = &s.screendump {
+    if let Some(Screendump { path: ppm, .. }) = &s.screendump {
         // Test output must be visible as text on the framebuffer, inside
         // the centred grid and nowhere else.
         let light = qemu::text_grid_light(ppm);

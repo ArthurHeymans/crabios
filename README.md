@@ -8,7 +8,7 @@ crabios booting SYSLINUX in QEMU. SYSLINUX loads through `INT 13h`, prints throu
 
 ## What it provides
 
-crabios provides the BIOS services a legacy bootloader needs. It has an 80x25 text console with VESA VBE, disks over NVMe, AHCI, SDHCI and USB mass storage, keyboard input from PS/2, USB HID and the serial console, the E820 memory map, PCI BIOS, and MBR boot. On x86-64 it can also boot a Linux kernel directly from a BLS entry or `grub.cfg`, without a legacy bootloader. [BIOS services](docs/bios-services.md) lists every interrupt and function.
+crabios provides the BIOS services a legacy bootloader needs. It has an 80x25 text console with VESA VBE, disks over NVMe, AHCI, SDHCI and USB mass storage, keyboard input from PS/2, USB HID and the serial console, the E820 memory map, PCI BIOS, and MBR boot. On x86-64 it can also boot a Linux kernel directly from a BLS entry or `grub.cfg`, without a legacy bootloader. A boot menu on the screen and the serial console lists every entry it finds. [BIOS services](docs/bios-services.md) lists every interrupt and function.
 
 ## Try it
 
