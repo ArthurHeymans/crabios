@@ -119,6 +119,11 @@ pub fn drive_count() -> u8 {
     DRIVES.lock().len() as u8
 }
 
+/// Storage device behind BIOS drive `dl`.
+pub fn drive_storage(dl: u8) -> Option<StorageId> {
+    drive(dl).map(|d| d.id)
+}
+
 fn drive(dl: u8) -> Option<DriveEntry> {
     let idx = dl.checked_sub(0x80)?;
     DRIVES.lock().get(idx as usize).copied()

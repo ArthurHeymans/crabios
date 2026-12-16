@@ -13,15 +13,14 @@ use crabefi_boot::fs::boot::{self as boot_fs, BootFilesystem, Kind as FsKind};
 use crabefi_boot::fs::gpt;
 use crabefi_boot::grub;
 use crabefi_boot::linux_boot::{
-    self, BootParams, E820MapError, LinuxMemoryBackend, LoadedLinux, Placement,
+    self, BootParams, E820MapError, LinuxBootError, LinuxMemoryBackend, Placement,
 };
 use crabefi_drivers::dma::PAGE_SIZE;
-use crabefi_drivers::drivers::storage;
-use crabefi_ui::FramebufferConfig;
+use crabefi_drivers::drivers::storage::{self, StorageDevice, StorageId};
 use heapless::{String, Vec};
 use spin::Mutex;
 
-use crate::bios::e820;
+use crate::bios::{display, e820};
 
 /// Tracks physical ranges claimed during a direct Linux load so kernel, initrd,
 /// boot_params, and cmdline never overlap each other.
@@ -142,140 +141,224 @@ fn boot_path(prefix: &str, path: &str) -> Option<String<128>> {
     Some(out)
 }
 
-/// Where entries are looked up and what the kernel is handed.
-#[derive(Clone, Copy)]
-struct LoadContext<'a> {
-    memory: &'a BiosLinuxMemoryBackend<'a>,
-    /// Prefix of BLS paths on this filesystem (e.g. `boot/`).
-    prefix: &'a str,
-    acpi_rsdp: Option<u64>,
-    framebuffer: Option<&'a FramebufferConfig>,
+/// Which configuration file named a Linux entry.
+#[derive(Clone, Copy, Debug)]
+pub enum Source {
+    Bls,
+    Grub,
 }
 
-/// Load one boot entry's kernel and initrds; returns the loaded kernel.
-fn load_entry<'a>(
-    fs: &mut dyn BootFilesystem,
-    ctx: LoadContext<'a>,
-    source: &str,
-    title: &str,
-    linux: &str,
-    initrds: &[impl AsRef<str>],
-    options: &str,
-) -> Option<LoadedLinux<'a>> {
-    let prefix = ctx.prefix;
-    let kernel = boot_path(prefix, linux)?;
-    let mut initrd_paths: Vec<String<128>, { bls::MAX_INITRDS }> = Vec::new();
-    for initrd in initrds {
-        initrd_paths
-            .push(boot_path(prefix, initrd.as_ref())?)
-            .ok()?;
-    }
-    let initrd_refs: Vec<&str, { bls::MAX_INITRDS }> =
-        initrd_paths.iter().map(|s| s.as_str()).collect();
-    log::info!("Direct Linux boot ({}): '{}' -> {}", source, title, kernel);
-    linux_boot::load_linux_from_fs::<true>(
-        fs,
-        ctx.memory,
-        kernel.as_str(),
-        &initrd_refs,
-        options,
-        ctx.acpi_rsdp,
-        ctx.framebuffer,
-        false,
-    )
-    .inspect_err(|e| log::warn!("{} entry '{}' failed: {:?}", source, title, e))
-    .ok()
-}
-
-/// Load the first working BLS (`<prefix>loader/entries`) or `grub.cfg`
-/// entry on `fs`.
-fn load_from_fs<'a>(fs: &mut dyn BootFilesystem, ctx: LoadContext<'a>) -> Option<LoadedLinux<'a>> {
-    if let Ok(discovery) = bls::discover_entries_at(fs, ctx.prefix) {
-        for entry in &discovery.entries {
-            let loaded = load_entry(
-                fs,
-                ctx,
-                "BLS",
-                entry.title.as_str(),
-                entry.linux.as_str(),
-                &entry.initrds,
-                entry.options.as_str(),
-            );
-            if loaded.is_some() {
-                return loaded;
-            }
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Bls => "BLS",
+            Source::Grub => "GRUB",
         }
     }
+}
 
-    if ctx.prefix.is_empty()
+/// A kernel named by a BLS or `grub.cfg` entry. Discovery only keeps entries
+/// whose kernel and initrds all exist.
+pub struct LinuxEntry {
+    pub title: alloc::string::String,
+    pub source: Source,
+    /// Short name of the disk, e.g. `NVMe ns1`.
+    pub disk: alloc::string::String,
+    device: StorageId,
+    partition: gpt::Partition,
+    filesystem: FsKind,
+    kernel: String<128>,
+    initrds: Vec<String<128>, { bls::MAX_INITRDS }>,
+    options: alloc::string::String,
+    acpi_rsdp: Option<u64>,
+}
+
+/// Why a [`LinuxEntry`] did not boot.
+#[derive(Debug)]
+pub enum LinuxBootFailure {
+    /// The filesystem could not be mounted again.
+    Mount,
+    Load(LinuxBootError),
+}
+
+impl core::fmt::Display for LinuxBootFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Mount => f.write_str("filesystem unavailable"),
+            Self::Load(e) => write!(f, "kernel load failed ({e:?})"),
+        }
+    }
+}
+
+/// The filesystem being scanned and what its entries are handed at boot.
+struct Volume<'a> {
+    device: &'a StorageDevice,
+    partition: &'a gpt::Partition,
+    /// How [`LinuxEntry::boot`] mounts it again.
+    filesystem: FsKind,
+    acpi_rsdp: Option<u64>,
+}
+
+impl Volume<'_> {
+    /// The entry for `linux` and `initrds` under `prefix`; `None` unless
+    /// every file exists and is non-empty.
+    fn entry(
+        &self,
+        fs: &mut dyn BootFilesystem,
+        prefix: &str,
+        (title, source): (&str, Source),
+        linux: &str,
+        initrds: &[impl AsRef<str>],
+        options: &str,
+    ) -> Option<LinuxEntry> {
+        let kernel = boot_path(prefix, linux)?;
+        let mut paths = Vec::new();
+        for initrd in initrds {
+            paths.push(boot_path(prefix, initrd.as_ref())?).ok()?;
+        }
+        let present = core::iter::once(&kernel)
+            .chain(&paths)
+            .all(|path| matches!(fs.file_size(path), Ok(1..)));
+        present.then(|| LinuxEntry {
+            title: title.into(),
+            source,
+            disk: self.device.label.as_str().into(),
+            device: self.device.id,
+            partition: self.partition.clone(),
+            filesystem: self.filesystem,
+            kernel,
+            initrds: paths,
+            options: options.into(),
+            acpi_rsdp: self.acpi_rsdp,
+        })
+    }
+}
+
+/// Add each usable BLS (`<prefix>loader/entries`) and, at the root,
+/// `grub.cfg` entry on `fs` to `out` while it is shorter than `limit`.
+/// Returns whether any was added.
+fn scan(
+    fs: &mut dyn BootFilesystem,
+    volume: &Volume<'_>,
+    prefix: &str,
+    out: &mut alloc::vec::Vec<LinuxEntry>,
+    limit: usize,
+) -> bool {
+    let before = out.len();
+    if let Ok(discovery) = bls::discover_entries_at(fs, prefix) {
+        let room = limit.saturating_sub(out.len());
+        out.extend(
+            discovery
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    let name = (e.display_title(), Source::Bls);
+                    volume.entry(fs, prefix, name, &e.linux, &e.initrds, &e.options)
+                })
+                .take(room),
+        );
+    }
+    if prefix.is_empty()
         && let Ok(grub_cfg) = grub::parse_config(fs)
     {
-        for entry in grub_cfg.entries.iter().filter(|e| e.is_valid()) {
-            let loaded = load_entry(
-                fs,
-                ctx,
-                "GRUB",
-                entry.title.as_str(),
-                entry.linux.as_str(),
-                &entry.initrds,
-                entry.options.as_str(),
-            );
-            if loaded.is_some() {
-                return loaded;
-            }
-        }
+        let room = limit.saturating_sub(out.len());
+        out.extend(
+            grub_cfg
+                .entries
+                .iter()
+                .filter(|e| e.is_valid())
+                .filter_map(|e| {
+                    let name = (e.title.as_str(), Source::Grub);
+                    volume.entry(fs, prefix, name, &e.linux, &e.initrds, &e.options)
+                })
+                .take(room),
+        );
     }
-    None
+    out.len() > before
 }
 
-/// Scan all discovered storage devices for partitions containing BLS or
-/// `grub.cfg` Linux entries (FAT, plus ext4 with the `ext4` feature) and boot
-/// the first valid kernel directly. Returns if nothing could be booted.
-pub fn try_discover_and_boot(acpi_rsdp: Option<u64>, framebuffer: Option<&FramebufferConfig>) {
-    let memory = BiosLinuxMemoryBackend::new(e820::regions());
-    let root = LoadContext {
-        memory: &memory,
-        prefix: "",
-        acpi_rsdp,
-        framebuffer,
-    };
-    for dev in storage::devices() {
-        let Ok(Ok(partitions)) = storage::with_disk(dev.id, gpt::read_partitions_auto) else {
+/// Up to `limit` usable BLS or `grub.cfg` Linux entries from the storage
+/// devices (FAT, plus ext4 with the `ext4` feature). Booted kernels get
+/// `acpi_rsdp`.
+pub fn discover(acpi_rsdp: Option<u64>, limit: usize) -> alloc::vec::Vec<LinuxEntry> {
+    let mut out = alloc::vec::Vec::new();
+    for device in &storage::devices() {
+        let Ok(Ok(partitions)) = storage::with_disk(device.id, gpt::read_partitions_auto) else {
             continue;
         };
-        for part in &partitions {
-            // The kernel is booted only after `with_filesystem` returns:
-            // booting shuts the storage drivers down, which must not happen
-            // while the disk is still borrowed.
-            let mut loaded =
-                boot_fs::with_filesystem(dev.id, part, FsKind::Fat, |fs| load_from_fs(fs, root))
-                    .flatten();
+        for partition in &partitions {
+            if out.len() >= limit {
+                return out;
+            }
+            let fat = Volume {
+                device,
+                partition,
+                filesystem: FsKind::Fat,
+                acpi_rsdp,
+            };
+            let on_fat = boot_fs::with_filesystem(device.id, partition, FsKind::Fat, |fs| {
+                scan(fs, &fat, "", &mut out, limit)
+            })
+            .unwrap_or(false);
 
             #[cfg(feature = "ext4")]
-            if loaded.is_none() && !part.is_esp {
+            if !on_fat && !partition.is_esp {
                 let kind = FsKind::Ext {
-                    media: dev.info,
-                    discovery: false,
+                    media: device.info,
+                    discovery: true,
                 };
-                loaded = boot_fs::with_filesystem(dev.id, part, kind, |fs| {
-                    // A separate /boot volume, then a root volume with /boot.
-                    load_from_fs(fs, root).or_else(|| {
-                        let boot = LoadContext {
-                            prefix: "boot/",
-                            ..root
-                        };
-                        load_from_fs(fs, boot)
-                    })
-                })
-                .flatten();
+                let ext = Volume {
+                    filesystem: kind.for_boot(),
+                    ..fat
+                };
+                boot_fs::with_filesystem(device.id, partition, kind, |fs| {
+                    // A separate /boot volume, and a root volume with /boot.
+                    scan(fs, &ext, "", &mut out, limit);
+                    scan(fs, &ext, "boot/", &mut out, limit);
+                });
             }
+            #[cfg(not(feature = "ext4"))]
+            let _ = on_fat;
+        }
+    }
+    out
+}
 
-            if let Some(mut kernel) = loaded.take() {
-                // SAFETY: the kernel, initrds and boot_params were placed in
-                // RAM claimed through `BiosLinuxMemoryBackend`, and no driver
-                // state is borrowed; control never returns.
-                unsafe { kernel.boot_direct() }
-            }
+impl LinuxEntry {
+    /// Load and start the kernel. Returns only if it could not be loaded.
+    pub fn boot(&self) -> LinuxBootFailure {
+        let memory = BiosLinuxMemoryBackend::new(e820::regions());
+        let framebuffer = display::framebuffer();
+        let initrds: Vec<&str, { bls::MAX_INITRDS }> =
+            self.initrds.iter().map(|s| s.as_str()).collect();
+        log::info!(
+            "Direct Linux boot ({}): {}",
+            self.source.name(),
+            self.kernel
+        );
+        // The kernel is started only after `with_filesystem` returns:
+        // booting shuts the storage drivers down, which must not happen
+        // while the disk is still borrowed.
+        let loaded =
+            boot_fs::with_filesystem(self.device, &self.partition, self.filesystem, |fs| {
+                linux_boot::load_linux_from_fs::<true>(
+                    fs,
+                    &memory,
+                    &self.kernel,
+                    &initrds,
+                    &self.options,
+                    self.acpi_rsdp,
+                    framebuffer.as_ref(),
+                    false,
+                )
+            });
+        match loaded {
+            None => LinuxBootFailure::Mount,
+            Some(Err(e)) => LinuxBootFailure::Load(e),
+            // SAFETY: the kernel, initrds and boot_params were placed in RAM
+            // claimed through `BiosLinuxMemoryBackend`, and no driver state
+            // is borrowed; control never returns.
+            Some(Ok(mut kernel)) => unsafe { kernel.boot_direct() },
         }
     }
 }
