@@ -1,7 +1,7 @@
 //! Minimal `zerocopy` coreboot table parser: memory map, framebuffer, serial
 //! console, ACPI RSDP, CBMEM entries (SMBIOS), and the forward tag.
 
-use crabefi_drivers::drivers::serial::SerialConfig;
+use crabefi_drivers::drivers::serial::{MmioInitPolicy, SerialConfig};
 use crabefi_drivers::platform::{MAX_ECAM_REGIONS, PciEcamRegion};
 use crabefi_memmap::{MemoryRegion, RegionType};
 use crabefi_ui::FramebufferConfig;
@@ -375,6 +375,8 @@ pub unsafe fn parse_tables<const N: usize>(hint: u64) -> CorebootTables<N> {
                             baud: ser.baud.get(),
                             regwidth: ser.regwidth.get(),
                             input_hertz: ser.input_hertz.get(),
+                            // coreboot has set its console up already.
+                            mmio_init_policy: MmioInitPolicy::Inherit,
                         });
                     }
                 }

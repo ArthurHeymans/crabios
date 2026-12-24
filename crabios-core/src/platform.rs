@@ -5,7 +5,7 @@
 //! the boundary types embedders construct.
 
 pub use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
-pub use crabefi_drivers::drivers::serial::SerialConfig;
+pub use crabefi_drivers::drivers::serial::{MmioInitPolicy, SerialConfig};
 pub use crabefi_drivers::platform::{
     ConsoleInput, DebugOutput, Key, KeyState, PciEcamRegion, Timer,
 };

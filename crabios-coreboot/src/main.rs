@@ -15,7 +15,8 @@ use crabefi_drivers::arch::x86::io;
 use crabefi_drivers::drivers::serial;
 
 use crabios_core::{
-    BootMenu, Config, Console, PhysRange, Platform, ResetHandler, SerialConfig, TimeSource,
+    BootMenu, Config, Console, MmioInitPolicy, PhysRange, Platform, ResetHandler, SerialConfig,
+    TimeSource,
 };
 use crabios_coreboot::tables;
 
@@ -91,6 +92,7 @@ const DEFAULT_SERIAL: SerialConfig = SerialConfig {
     baud: 115_200,
     regwidth: 1,
     input_hertz: 0,
+    mmio_init_policy: MmioInitPolicy::Program,
 };
 
 /// Log an init-stage failure and stop. Policy lives here, at the payload
