@@ -58,18 +58,23 @@ pub fn init(m: &mut impl Seg40) {
 
 /// Append a key (`scan << 8 | ascii`). Returns `false` if the buffer is full.
 pub fn push(m: &mut impl Seg40, key: u16) -> bool {
-    let (start, end) = bounds(m);
-    let tail = m.read16(TAIL);
-    let mut next = tail.wrapping_add(2);
-    if next >= end {
-        next = start;
-    }
+    let next = next_tail(m);
     if next == m.read16(HEAD) {
         return false;
     }
-    m.write16(tail as usize, key);
+    m.write16(m.read16(TAIL) as usize, key);
     m.write16(TAIL, next);
     true
+}
+
+fn next_tail(m: &impl Seg40) -> u16 {
+    let (start, end) = bounds(m);
+    let next = m.read16(TAIL).wrapping_add(2);
+    if next >= end { start } else { next }
+}
+
+fn is_full(m: &impl Seg40) -> bool {
+    next_tail(m) == m.read16(HEAD)
 }
 
 /// Next key without removing it.
@@ -205,7 +210,11 @@ pub fn poll_devices() {
             let _ = push(&mut seg, key);
         }
     }
-    while let Some(key) = serial_key() {
+    // Text pasted into a terminal outruns the 15-key buffer: leave the rest
+    // in the UART until a caller has made room.
+    while !is_full(&seg)
+        && let Some(key) = serial_key()
+    {
         let _ = push(&mut seg, key);
     }
 }
@@ -291,6 +300,7 @@ mod tests {
             for i in 0..15 {
                 assert!(push(&mut m, round * 100 + i), "push {i}");
             }
+            assert!(is_full(&m));
             assert!(!push(&mut m, 0xFFFF), "buffer must be full");
             for i in 0..15 {
                 assert_eq!(pop(&mut m), Some(round * 100 + i));
