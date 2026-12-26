@@ -171,8 +171,10 @@ fn discard_keys(settle_ms: u64) {
     let mut seg = kbd::PhysSeg40;
     loop {
         kbd::poll_devices();
-        while kbd::pop(&mut seg).is_some() {}
-        if settle.is_expired() {
+        // One poll takes no more than the key buffer holds.
+        if kbd::pop(&mut seg).is_some() {
+            while kbd::pop(&mut seg).is_some() {}
+        } else if settle.is_expired() {
             return;
         }
         core::hint::spin_loop();
