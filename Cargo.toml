@@ -13,10 +13,10 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
-crabefi-boot = { git = "https://github.com/ArthurHeymans/CrabEFI", rev = "b5512c53000e039c51d0840f7b21b1498d2cc64a" }
-crabefi-drivers = { git = "https://github.com/ArthurHeymans/CrabEFI", rev = "b5512c53000e039c51d0840f7b21b1498d2cc64a" }
-crabefi-memmap = { git = "https://github.com/ArthurHeymans/CrabEFI", rev = "b5512c53000e039c51d0840f7b21b1498d2cc64a" }
-crabefi-ui = { git = "https://github.com/ArthurHeymans/CrabEFI", rev = "b5512c53000e039c51d0840f7b21b1498d2cc64a" }
+crabefi-boot = { git = "https://github.com/ArthurHeymans/CrabEFI.git", rev = "223a655fd0a9721cd657ef299c4b4f73dfde8ca8" }
+crabefi-drivers = { git = "https://github.com/ArthurHeymans/CrabEFI.git", rev = "223a655fd0a9721cd657ef299c4b4f73dfde8ca8" }
+crabefi-memmap = { git = "https://github.com/ArthurHeymans/CrabEFI.git", rev = "223a655fd0a9721cd657ef299c4b4f73dfde8ca8" }
+crabefi-ui = { git = "https://github.com/ArthurHeymans/CrabEFI.git", rev = "223a655fd0a9721cd657ef299c4b4f73dfde8ca8" }
 log = "0.4"
 spin = "0.12"
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

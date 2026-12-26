@@ -191,9 +191,10 @@ fn init_console(console: Console) -> Option<u16> {
 }
 
 /// Time source for driver delays, chosen once in [`Config`].
-pub enum TimeSource<'a> {
-    /// Platform-provided monotonic timer (sampled once at install).
-    Platform(&'a dyn Timer),
+pub enum TimeSource {
+    /// Platform-provided monotonic timer. The drivers keep it: BIOS services
+    /// still use it after boot.
+    Platform(&'static dyn Timer),
     /// Calibrate the TSC (against the ACPI PM timer when the RSDP in
     /// [`Config::acpi_rsdp`] is given).
     CalibrateTsc,
@@ -203,7 +204,7 @@ pub enum TimeSource<'a> {
 /// firmware regions supplied to [`Platform::new`].
 pub struct Config<'a> {
     /// Time source for driver delays.
-    pub time: TimeSource<'a>,
+    pub time: TimeSource,
     /// Optional linear framebuffer (GOP-style text rendering + VBE).
     pub framebuffer: Option<FramebufferConfig>,
     /// Optional PCIe ECAM regions (falls back to legacy 0xCF8/0xCFC if empty).

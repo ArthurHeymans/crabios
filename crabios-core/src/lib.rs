@@ -47,7 +47,7 @@ pub use init::{
 pub use platform::{
     BlockDevice, BlockDeviceInfo, BlockError, Console, ConsoleInput, DebugOutput,
     FramebufferConfig, Key, KeyState, LegacyRegion, MemoryRegion as BiosMemoryRegion, MemoryType,
-    PciEcamRegion, PhysRange, ResetHandler, SerialConfig, Timer,
+    MmioInitPolicy, PciEcamRegion, PhysRange, ResetHandler, SerialConfig, Timer,
 };
 pub use shim16::InstallError as ShimInstallError;
 
