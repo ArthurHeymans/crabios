@@ -45,13 +45,15 @@ impl IntelPam {
         use crabefi_drivers::drivers::pci::{self, PciAddress};
 
         let bridge = PciAddress::new(0, 0, 0, 0);
-        let pam0 = match pci::read_config_u32(bridge, 0) {
-            0x29C0_8086 => 0x90, // Q35 MCH
-            0x1237_8086 => 0x59, // i440FX PMC
-            _ => return,         // Assume the embedder already routed the F-segment to RAM.
+        let pam0 = match pci::try_read_config_u32(bridge, 0) {
+            Ok(0x29C0_8086) => 0x90, // Q35 MCH
+            Ok(0x1237_8086) => 0x59, // i440FX PMC
+            _ => return,             // Assume the embedder already routed the F-segment to RAM.
         };
-        let val = pci::read_config_u8(bridge, pam0);
-        pci::write_config_u8(bridge, pam0, (val & !0x30) | mode as u8);
+        let Ok(val) = pci::try_read_config_u8(bridge, pam0) else {
+            return;
+        };
+        let _ = pci::try_write_config_u8(bridge, pam0, (val & !0x30) | mode as u8);
     }
 }
 

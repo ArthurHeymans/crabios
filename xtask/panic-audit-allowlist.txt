@@ -80,10 +80,11 @@
 1 <str as core::ops::index::Index<core::ops::range::Range<usize>>>::index  # core/bit_field bounds or alignment check inlined from driver code
 1 <u32 as bit_field::BitField>::get_bits::<core::ops::range::RangeInclusive<usize>>  # core/bit_field bounds or alignment check inlined from driver code
 1 <u32 as bit_field::BitField>::set_bits::<core::ops::range::RangeInclusive<usize>>  # core/bit_field bounds or alignment check inlined from driver code
-1 crabefi_drivers::drivers::pci::read_config_u32  # crabefi PCI access RefCell borrow; never re-entered
-1 crabefi_drivers::drivers::pci::read_config_u8  # crabefi PCI access RefCell borrow; never re-entered
-1 crabefi_drivers::drivers::pci::write_config_u16  # crabefi PCI access RefCell borrow; never re-entered
-1 crabefi_drivers::drivers::pci::write_config_u8  # crabefi PCI access RefCell borrow; never re-entered
+1 <crabefi_drivers::drivers::usb::uhci::UhciController>::disable_legacy_support  # crabefi PCI access RefCell borrow; never re-entered
+1 crabefi_drivers::drivers::pci::try_read_config_u32  # crabefi PCI access RefCell borrow; never re-entered
+1 crabefi_drivers::drivers::pci::try_read_config_u8  # crabefi PCI access RefCell borrow; never re-entered
+1 crabefi_drivers::drivers::pci::try_write_config_u32  # crabefi PCI access RefCell borrow; never re-entered
+1 crabefi_drivers::drivers::pci::try_write_config_u8  # crabefi PCI access RefCell borrow; never re-entered
 1 crabefi_drivers::exec::sleep_ms::{closure#0}  # crabefi async executor (USB background tasks)
 1 crabefi_drivers::drivers::serial::try_read  # crabefi serial RefCell borrow; never re-entered
 1 crabefi_drivers::drivers::storage::with_disk_dyn  # crabefi storage registry RefCell borrow; never re-entered
