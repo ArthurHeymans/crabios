@@ -234,15 +234,19 @@ fn pci_bios(regs: &mut Bregs) {
                 return pci_finish(regs, PCI_BAD_REGISTER);
             }
             let addr = bdf(regs);
-            match op {
-                0x08 => regs.set_cl(pci::read_config_u8(addr, reg)),
-                0x09 => regs.set_cx(pci::read_config_u16(addr, reg)),
-                0x0A => regs.ecx = pci::read_config_u32(addr, reg),
-                0x0B => pci::write_config_u8(addr, reg, regs.cl()),
-                0x0C => pci::write_config_u16(addr, reg, regs.cx()),
-                _ => pci::write_config_u32(addr, reg, regs.ecx),
-            }
-            pci_finish(regs, PCI_SUCCESSFUL);
+            let result = match op {
+                0x08 => pci::try_read_config_u8(addr, reg).map(|v| regs.set_cl(v)),
+                0x09 => pci::try_read_config_u16(addr, reg).map(|v| regs.set_cx(v)),
+                0x0A => pci::try_read_config_u32(addr, reg).map(|v| regs.ecx = v),
+                0x0B => pci::try_write_config_u8(addr, reg, regs.cl()),
+                0x0C => pci::try_write_config_u16(addr, reg, regs.cx()),
+                _ => pci::try_write_config_u32(addr, reg, regs.ecx),
+            };
+            let status = match result {
+                Ok(()) => PCI_SUCCESSFUL,
+                Err(_) => PCI_BAD_REGISTER,
+            };
+            pci_finish(regs, status);
         }
         other => {
             log::debug!("PCI BIOS unhandled AL={:#04x}", other);
