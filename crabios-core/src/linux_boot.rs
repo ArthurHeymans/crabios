@@ -43,12 +43,7 @@ impl<'a> BiosLinuxMemoryBackend<'a> {
 // the sole boot session's claim set until freed.
 unsafe impl LinuxMemoryBackend for BiosLinuxMemoryBackend<'_> {
     fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError> {
-        // CrabEFI truncates at the Linux zeropage limit. Never publish a prefix.
-        if self.map.len() > 128 {
-            return Err(E820MapError::TooManyEntries);
-        }
-        params.set_memory_map(self.map);
-        Ok(params.num_e820_entries())
+        params.set_memory_map(self.map)
     }
 
     fn claim_address(&self, address: u64, pages: u64) -> bool {

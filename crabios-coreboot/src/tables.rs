@@ -2,7 +2,7 @@
 //! console, ACPI RSDP, CBMEM entries (SMBIOS), and the forward tag.
 
 use crabefi_drivers::drivers::serial::{MmioInitPolicy, SerialConfig};
-use crabefi_drivers::platform::{MAX_ECAM_REGIONS, PciEcamRegion};
+use crabefi_drivers::platform::{EcamReadWidth, MAX_ECAM_REGIONS, PciEcamRegion};
 use crabefi_memmap::{MemoryRegion, RegionType};
 use crabefi_ui::FramebufferConfig;
 use heapless::Vec;
@@ -166,6 +166,7 @@ fn mcfg_region(e: [u8; 16]) -> Option<PciEcamRegion> {
         segment: u16::from_le_bytes([e[8], e[9]]),
         bus_start: e[10],
         bus_end: e[11],
+        read_width: EcamReadWidth::Native,
     })
 }
 

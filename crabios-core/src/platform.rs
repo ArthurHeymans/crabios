@@ -7,7 +7,7 @@
 pub use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
 pub use crabefi_drivers::drivers::serial::{MmioInitPolicy, SerialConfig};
 pub use crabefi_drivers::platform::{
-    ConsoleInput, DebugOutput, Key, KeyState, PciEcamRegion, Timer,
+    ConsoleInput, DebugOutput, EcamReadWidth, Key, KeyState, PciEcamRegion, Timer,
 };
 pub use crabefi_memmap::{MemoryRegion, RegionType as MemoryType};
 pub use crabefi_ui::FramebufferConfig;

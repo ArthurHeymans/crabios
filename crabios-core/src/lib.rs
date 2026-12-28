@@ -45,7 +45,7 @@ pub use init::{
     MAX_FIRMWARE_REGIONS, Platform, TimeSource,
 };
 pub use platform::{
-    BlockDevice, BlockDeviceInfo, BlockError, Console, ConsoleInput, DebugOutput,
+    BlockDevice, BlockDeviceInfo, BlockError, Console, ConsoleInput, DebugOutput, EcamReadWidth,
     FramebufferConfig, Key, KeyState, LegacyRegion, MemoryRegion as BiosMemoryRegion, MemoryType,
     MmioInitPolicy, PciEcamRegion, PhysRange, ResetHandler, SerialConfig, Timer,
 };
