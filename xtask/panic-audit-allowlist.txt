@@ -33,6 +33,7 @@
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::request_sense_with::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::scsi_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::scsi_command_with::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
+1 <crabefi_drivers::drivers::usb::ohci::OhciController as crabefi_drivers::drivers::usb::controller::UsbController>::bulk_transfer  # slices the caller's buffer behind what is transferred, which never exceeds its length
 1 <crabefi_drivers::drivers::usb::ohci::OhciController as crabefi_drivers::drivers::usb::port::PortController>::root_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::Hub>::isolate_or_quarantine  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::Pipe>::configuration::{closure#0}::{closure#0}::{closure#0}::<i16>  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
