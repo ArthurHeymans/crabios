@@ -6,6 +6,10 @@
 1 <core::fmt::Formatter>::debug_c_like_enum_write_str  # core::fmt internals used by log formatting
 1 <core::fmt::Formatter>::debug_struct_fields_finish  # core::fmt internals used by log formatting
 1 <crabefi_drivers::drivers::ahci::AhciController>::comreset_port_async::{closure#0}  # storage controller driver (crabefi-drivers): bounds/invariant checks
+1 <crabefi_drivers::drivers::ahci::AhciController>::stop_port  # port_regs(port): the port is one init_ports_with_sss found in the 32-bit PI mask, 0-31 of 32 registers
+1 <crabefi_drivers::drivers::ahci::AhciController>::kick_engine_with_clo  # port_regs(port): the port is one init_ports_with_sss found in the 32-bit PI mask, 0-31 of 32 registers
+1 <crabefi_drivers::drivers::ahci::AhciController>::issue_command_with_timeout  # port_regs(port): the port is one init_ports_with_sss found in the 32-bit PI mask, 0-31 of 32 registers
+1 <crabefi_drivers::drivers::ahci::AhciController>::find_free_slot  # port_regs(port): the port is one init_ports_with_sss found in the 32-bit PI mask, 0-31 of 32 registers
 1 <crabefi_drivers::drivers::mmio::MmioRegion>::check_access  # storage controller driver (crabefi-drivers): bounds/invariant checks
 1 <crabefi_drivers::drivers::storage::Disk<crabefi_drivers::drivers::storage::UsbDisk> as crabefi_drivers::drivers::block::BlockDevice>::flush  # block request validation in crabefi-drivers storage (slice length)
 1 <core::iter::adapters::GenericShunt<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <hidreport::ArrayField>::extract::{closure#0}>, core::result::Result<!, hidreport::ParserError>> as core::iter::traits::iterator::Iterator>::next  # USB HID report parsing (crabefi-drivers/hidreport)
@@ -27,6 +31,7 @@
 1 <crabefi_drivers::cell::Local<core::option::Option<crabefi_drivers::drivers::usb::port::DefaultAddress>>>::borrow  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::controller::DescriptorIterator as core::iter::traits::iterator::Iterator>::next  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::ehci::EhciController as crabefi_drivers::drivers::usb::port::PortController>::root_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
+1 <crabefi_drivers::drivers::usb::ehci::EhciController as crabefi_drivers::drivers::usb::port::PortController>::root_status  # portsc(port): Port::root_status, for ports below num_ports, which is clamped to 15 of 15 registers
 1 <crabefi_drivers::drivers::usb::mass_storage::Transport>::pause::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::bot_reset_recovery_with::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::clear_endpoint_halt::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
@@ -35,6 +40,7 @@
 1 <crabefi_drivers::drivers::usb::mass_storage::UsbMassStorage>::scsi_command_with::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::ohci::OhciController as crabefi_drivers::drivers::usb::controller::UsbController>::bulk_transfer  # slices the caller's buffer behind what is transferred, which never exceeds its length
 1 <crabefi_drivers::drivers::usb::ohci::OhciController as crabefi_drivers::drivers::usb::port::PortController>::root_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
+1 <crabefi_drivers::drivers::usb::ohci::OhciController as crabefi_drivers::drivers::usb::port::PortController>::root_status  # port_status(port): Port::root_status, for ports below num_ports, which is clamped to 8 of 15 registers
 1 <crabefi_drivers::drivers::usb::port::Hub>::isolate_or_quarantine  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::Pipe>::configuration::{closure#0}::{closure#0}::{closure#0}::<i16>  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::Pipe>::control::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
@@ -48,6 +54,7 @@
 1 <crabefi_drivers::drivers::usb::port::Port>::hub_status::{closure#0}  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::port::TransferTicket as core::ops::drop::Drop>::drop  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::uhci::UhciController as crabefi_drivers::drivers::usb::port::PortController>::root_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
+1 <crabefi_drivers::drivers::usb::uhci::UhciController as crabefi_drivers::drivers::usb::port::PortController>::root_status  # portsc(port): Port::root_status, for ports below num_ports, which is always 2 of 2 registers
 1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::controller::UsbController>::control_transfer  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::port::PortController>::root_command  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::port::PortController>::root_status  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
@@ -60,12 +67,6 @@
 1 <crabefi_drivers::drivers::usb::xhci::XhciController>::wait_command_completion  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <crabefi_drivers::drivers::usb::xhci::ring::TrbRing>::new  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <embassy_futures::select::Select<crabefi_drivers::drivers::usb::port::wait_for_port_change<crabefi_drivers::drivers::usb::port::Port>::{closure#0}, crabefi_drivers::drivers::usb::port::port_task<crabefi_drivers::drivers::usb::port::Port>::{closure#0}::{closure#1}> as core::future::future::Future>::poll  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <xhci::context::Endpoint<16> as xhci::context::EndpointHandler>::set_tr_dequeue_pointer  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <xhci::context::Endpoint<8> as xhci::context::EndpointHandler>::set_tr_dequeue_pointer  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <xhci::context::InputControl<16> as xhci::context::InputControlHandler>::set_add_context_flag  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <xhci::context::InputControl<8> as xhci::context::InputControlHandler>::set_add_context_flag  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <xhci::context::Slot<16> as xhci::context::SlotHandler>::context_entries  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
-1 <xhci::context::Slot<8> as xhci::context::SlotHandler>::context_entries  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <xhci::registers::operational::PortRegisterSetArray<crabefi_drivers::drivers::usb::xhci::IdentityMapper>>::port_mut  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <xhci::registers::runtime::InterrupterRegisterSet<crabefi_drivers::drivers::usb::xhci::IdentityMapper>>::interrupter_mut  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
 1 <xhci::ring::trb::event::HostController>::completion_code  # USB host controller driver (crabefi-drivers/xhci): controller state invariants
@@ -105,7 +106,6 @@
 1 crabios_core::bios::kbd::poll_devices  # inlined crabefi RefCell borrow (keyboard_common::DEVICES); never re-entered
 1 crabios_core::dispatch::crabios_dispatch  # inlined crabefi RefCell borrows (pci::PCI, keyboard_common::DEVICES); BIOS calls never re-enter, so they cannot be already borrowed
 1 crabefi_drivers::exec::poll_background  # crabefi async executor RefCell borrow; never re-entered
-1 <crabefi_drivers::drivers::usb::ehci::Qtd>::set_buffers  # qTD array bounds; max_transfer_len limits the DMA window to five pages
 1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::controller::UsbController>::bulk_transfer  # xHCI bulk transfer state and ring invariants
 1 <crabefi_drivers::drivers::usb::xhci::XhciController as crabefi_drivers::drivers::usb::controller::UsbController>::interrupt_transfer  # xHCI interrupt transfer state and ring invariants
 1 <crabefi_drivers::drivers::usb::xhci::XhciController>::queue_bulk_trb  # xHCI bulk ring and endpoint state invariant
